@@ -299,6 +299,80 @@ def committed(tmp_path, monkeypatch):
     return repo, git
 
 
+@pytest.mark.parametrize("kind", ["missing", "not_git", "empty_repo"])
+def test_pr_review_refuses_unusable_checkout_before_github(tmp_path, monkeypatch, kind):
+    checkout = tmp_path / kind
+    if kind != "missing":
+        checkout.mkdir()
+    if kind == "empty_repo":
+        subprocess.run(["git", "-C", str(checkout), "init", "-q"], check=True, capture_output=True)
+
+    def no_token():
+        pytest.fail("An unusable checkout must be refused before looking up a GitHub token")
+
+    monkeypatch.setattr(cli, "_token", no_token)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["review", "acme/widget#7", "--no-model", "--checkout", str(checkout)])
+    assert str(checkout) in str(caught.value)
+    assert "git checkout" in str(caught.value)
+
+
+@pytest.mark.parametrize("inside_a_repo", [False, True])
+def test_pr_review_refuses_an_empty_checkout_wherever_it_runs(committed, tmp_path, monkeypatch, inside_a_repo):
+    if not inside_a_repo:
+        monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_token", lambda: pytest.fail("An empty --checkout must be refused before looking up a GitHub token"))
+    with pytest.raises(SystemExit, match="--checkout is empty"):
+        cli.main(["review", "acme/widget#7", "--no-model", "--checkout", ""])
+
+
+def test_pr_review_takes_a_checkout_that_was_only_fetched(committed, tmp_path, monkeypatch):
+    """`git init` and `git fetch` leave HEAD without a commit, but the history is read from origin/main."""
+    from types import SimpleNamespace
+
+    from fakes import FakeGitHub
+
+    repo, _git = committed
+    fetched = tmp_path / "fetched"
+    fetched.mkdir()
+    for args in (["init", "-q", "-b", "work"], ["remote", "add", "origin", str(repo)], ["fetch", "-q", "origin"]):
+        subprocess.run(["git", "-C", str(fetched), *args], check=True, capture_output=True)
+    monkeypatch.setattr("stratum_open.github.api.GitHub", lambda *args, **kwargs: FakeGitHub(diff=""))
+    monkeypatch.setattr(cli, "_token", lambda: "synthetic")
+    called = []
+
+    def review_pull(ctx, number, *, full, post):
+        called.append((ctx.checkout, ctx.history_ref))
+        return SimpleNamespace(status="dry-run", summary="Test review", findings=[])
+
+    monkeypatch.setattr("stratum_open.runner.review_pull", review_pull)
+    assert cli.main(["review", "acme/widget#7", "--no-model", "--checkout", str(fetched)]) == 0
+    assert called == [(str(fetched), "refs/remotes/origin/main")]
+
+
+@pytest.mark.parametrize("use_checkout", [False, True])
+def test_pr_review_keeps_optional_valid_checkout(committed, monkeypatch, use_checkout):
+    from types import SimpleNamespace
+    from fakes import FakeGitHub
+
+    repo, _git = committed
+    gh = FakeGitHub(diff="")
+    monkeypatch.setattr("stratum_open.github.api.GitHub", lambda *args, **kwargs: gh)
+    monkeypatch.setattr(cli, "_token", lambda: "synthetic")
+    called = []
+
+    def review_pull(ctx, number, *, full, post):
+        called.append((ctx.checkout, number, post))
+        return SimpleNamespace(status="dry-run", summary="Test review", findings=[])
+
+    monkeypatch.setattr("stratum_open.runner.review_pull", review_pull)
+    args = ["review", "acme/widget#7", "--no-model"]
+    if use_checkout:
+        args.extend(["--checkout", str(repo)])
+    assert cli.main(args) == 0
+    assert called == [(str(repo) if use_checkout else None, 7, False)]
+
+
 def test_review_staged_reads_only_what_is_staged(committed, capsys, monkeypatch):
     repo, git = committed
     (repo / "sub").mkdir()

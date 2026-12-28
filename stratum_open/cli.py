@@ -180,6 +180,10 @@ def _review(args) -> int:
     match = _PR.match(args.target)
     if not match:
         sys.exit(f"Not a PR: {args.target}. Use https://github.com/owner/repo/pull/12 or owner/repo#12.")
+    if args.checkout == "":  # an unset variable in a script; `git -C ""` would read the current folder
+        sys.exit("--checkout is empty: give the folder of a clone of the PR's repo, or leave it out.")
+    if args.checkout is not None and not _has_history(args.checkout):
+        sys.exit(f"Couldn't read {args.checkout}: is it a git checkout with a commit?")
     from stratum_open.checks.dependencies import PackageLookup
     from stratum_open.github.api import GitHub
     from stratum_open.runner import Context, checkout_ref, load_context_policy, review_pull
@@ -204,6 +208,15 @@ def _review(args) -> int:
     _write_sarif(args.sarif, outcome.findings)
     _write_json(args.json, outcome.findings)
     return 0
+
+
+def _has_history(checkout: str) -> bool:
+    """Whether a checkout has a commit to read history from: on HEAD, or on
+    any branch, since `checkout_ref` reads the default branch rather than
+    HEAD, and a repo that was only fetched has nothing on HEAD."""
+    if commit_sha(checkout, "HEAD") is not None:
+        return True
+    return bool(_git_or_none(checkout, "for-each-ref", "--count=1", "--format=%(objectname)", "refs/heads", "refs/remotes"))
 
 
 def _review_local(args, base: str) -> int:
