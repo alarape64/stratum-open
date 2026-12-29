@@ -31,6 +31,12 @@ CI finished after Stratum did, or someone edited the description. Set up [`workf
 
 The review was incomplete: a model call failed or was cut off, a finding could be about any of several files, or a file couldn't be read. The summary says which under "Couldn't do everything".
 
+## A PR waits in the merge queue, or falls out of it
+
+**It waits for Stratum's check until GitHub gives up.** The workflow needs [the `merge_group` trigger](github-action.md#use-githubs-merge-queue), and the App needs the merge group event. 0.3.0 has neither.
+
+**Stratum's check fails there.** It says why. When it's the PR's own result, fix the finding or [ignore it](commands.md), then add the PR to the queue again.
+
 ## The model failed or didn't finish
 
 **Most calls fail.** Stratum couldn't reach the server, or the server doesn't have that model. Check the endpoint and the model's name. For a server on a private network, the runner has to be on that network too.
