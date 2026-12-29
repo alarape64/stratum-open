@@ -32,6 +32,7 @@ import time
 from collections import OrderedDict
 import traceback
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import requests
@@ -69,9 +70,8 @@ _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 class AppAuth:
     """App JWTs and short-lived installation tokens."""
 
-    def __init__(self, app_id: str, private_key: str, *, api: str = API, session: requests.Session | None = None):
+    def __init__(self, app_id: str, private_key: str, *, api: str = API):
         self.app_id, self.private_key, self.api = app_id, private_key, api.rstrip("/")
-        self.session = session or requests.Session()
         self._tokens: dict[int, tuple[str, float]] = {}
         self._login: str | None = None
         self._lock = threading.Lock()
@@ -82,13 +82,9 @@ class AppAuth:
         now = int(time.time())
         return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": self.app_id}, self.private_key, algorithm="RS256")
 
-    def _app_get(self, path: str) -> Any:
-        response = self.session.get(f"{self.api}{path}", headers=self._headers(), timeout=30)
-        response.raise_for_status()
-        return response.json()
-
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.jwt()}", "Accept": "application/vnd.github+json", "User-Agent": "stratum-open"}
+    def _as_app(self) -> GitHub:
+        """The client, with its retries, for what the App asks as itself."""
+        return GitHub(self.jwt(), "", api=self.api)
 
     def token(self, installation_id: int) -> str:
         with self._lock:
@@ -96,25 +92,23 @@ class AppAuth:
             if cached and cached[1] - time.time() > 300:
                 return cached[0]
             try:
-                response = self.session.post(f"{self.api}/app/installations/{installation_id}/access_tokens", headers=self._headers(), timeout=30)
-                response.raise_for_status()
-            except requests.RequestException:
+                data = self._as_app().request("POST", f"/app/installations/{installation_id}/access_tokens")
+            except (GitHubError, requests.RequestException):
                 if cached and cached[1] > time.time():  # still good; the next call asks again
                     return cached[0]
                 raise
-            data = response.json()
             expires = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00")).timestamp()
             self._tokens[installation_id] = (data["token"], expires)
             return data["token"]
 
     def bot_login(self) -> str:
         if self._login is None:
-            self._login = f"{self._app_get('/app')['slug']}[bot]"
+            self._login = f"{self._as_app().get('/app')['slug']}[bot]"
         return self._login
 
     def installations(self) -> list[dict]:
-        """Every installation, page by page, with the client's retries."""
-        return list(GitHub(self.jwt(), "", api=self.api).paginate("/app/installations"))
+        """Every installation, page by page."""
+        return list(self._as_app().paginate("/app/installations"))
 
 
 class Server:
@@ -296,6 +290,10 @@ class Server:
                     retry = True
                 else:
                     retry = False
+                    oldest = next(k for k in self._pending if k[:2] == key[:2])
+                    if oldest != key:  # waiting turns the queue's order around: the PR's jobs run as they came
+                        self._queue.put(key)
+                        key = oldest
                     event, payload = self._pending.pop(key)
                     self._busy.add(key)
             if retry:
@@ -334,22 +332,22 @@ class Server:
             edited = action == "edited"  # it starts no review, so review.events doesn't apply
             reason = skip_reason(payload["pull_request"], None if edited else action, ctx.policy)
             if reason:
-                self.storage.record_job(repo, number, "review", "skipped", reason)
                 self._queue_after(ctx, payload)  # the queue lists PRs that aren't reviewed too
+                self.storage.record_job(repo, number, "review", "skipped", reason)
                 return
             try:
                 collect_votes(ctx.gh, number, ctx.bot, self.storage)
-            except (GitHubError, requests.RequestException) as exc:  # votes wait for the next push; the review goes on
+            except (GitHubError, requests.RequestException, sqlite3.Error) as exc:  # votes wait for the next push; the review goes on
                 self.log(redact(f"{repo}#{number}: couldn't read reactions: {type(exc).__name__}: {exc}"))
             outcome = review_pull(ctx, number, **({"edited": True} if edited else {}))
+            self._queue_after(ctx, payload)  # first, as the database can fail
             self.storage.record_job(repo, number, "review", outcome.status, outcome.note)
-            self._queue_after(ctx, payload)
         else:
             number = (payload.get("issue") or payload.get("pull_request") or {}).get("number")
             done = handle(ctx, event, payload)
-            self.storage.record_job(repo, number, "command", done or "none")
             if done in LABEL_COMMANDS.values():  # `/stratum review` or `ignore` ran, and may have changed the PR's label
                 self._queue_after(ctx, payload)
+            self.storage.record_job(repo, number, "command", done or "none")
         self.storage.purge(findings_days=ctx.policy.data.findings_retention_days, jobs_days=JOBS_DAYS, repo=repo)
 
     def context(self, installation_id: int, repo: str, default_branch: str) -> Context:
@@ -529,8 +527,13 @@ class Server:
 
 def _clone_or_fetch(path: str, url: str, branch: str, header: str, shallow: str) -> None:
     if os.path.isdir(os.path.join(path, ".git")):
-        _git(["-c", f"http.extraHeader={header}", "-C", path, "fetch", "--quiet", shallow, url, branch])
-        _git(["-C", path, "checkout", "--quiet", "-B", branch, "FETCH_HEAD"])
+        # A git that was stopped halfway, most often with the server, leaves its locks, and no later one gets past them.
+        git = Path(path, ".git")
+        for lock in [*git.glob("*.lock"), *git.glob("refs/**/*.lock")]:
+            lock.unlink(missing_ok=True)
+        # --git-dir: with a broken .git, one half deleted say, git would take the repo of a folder above for this one.
+        _git(["-c", f"http.extraHeader={header}", "-C", path, "--git-dir=.git", "fetch", "--quiet", shallow, url, branch])
+        _git(["-C", path, "checkout", "--quiet", "--force", "-B", branch, "FETCH_HEAD"])  # over files a stopped checkout left
         _git(["-C", path, "update-ref", f"refs/remotes/origin/{branch}", "FETCH_HEAD"])
     else:
         _git(["-c", f"http.extraHeader={header}", "clone", "--quiet", "--single-branch", "--branch", branch, shallow, url, path])

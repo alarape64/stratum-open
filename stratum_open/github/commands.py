@@ -23,7 +23,14 @@ from stratum_open.github import publish
 from stratum_open.github.api import WRITE, GitHubError
 from stratum_open.model import Reply, named
 from stratum_open.policy import Commands, endpoint_off
-from stratum_open.review import call_model, described, parse, parse_with_rest, plain  # noqa: F401  (parse: re-exported) It lives next to demention(), which keeps model text from matching it
+from stratum_open.review import (  # noqa: F401  (parse: re-exported) It lives next to demention(), which keeps model text from matching it
+    call_model,
+    cut,
+    described,
+    parse,
+    parse_with_rest,
+    plain,
+)
 from stratum_open.runner import Context, excluded, from_fork, record_for, review_pull
 from stratum_open.util import AI_MARK, redact
 
@@ -34,8 +41,8 @@ MUTE_LEARNS = ("The Action can't store a mute, but this repo has `review.learn_f
                "write access voted it down enough on recent PRs (5 votes or more, 60% of them 👎 or `/stratum ignore`). "
                "For this PR alone, use `/stratum ignore <rule>`.")
 
-# Commands that can call the model: explain, ask, and the ones that review again.
-NEEDS_MODEL = {"review", "re-review", "rereview", "ignore", "explain", "ask"}
+# Commands that can call the model. An ignore reviews again too, but only with the checks.
+NEEDS_MODEL = {"review", "re-review", "rereview", "explain", "ask"}
 # Commands that review again, so they can change a PR's triage label, and the queue with it,
 # and the command in `commands` (the policy) that says who may run each.
 LABEL_COMMANDS = {"review": "review", "re-review": "review", "rereview": "review", "ignore": "ignore"}
@@ -552,7 +559,7 @@ def _record_text(ctx: Context, login: str) -> str:
         for strike in record.strikes:
             how = "reverted" if strike.kind == "revert" else f"fixed within {policy.followup_days} days"
             # Both titles at once: a backtick with no closing one in the first would open the code in the second.
-            lines.append(plain(f"  - #{strike.pr.number} {strike.pr.title[:70]}: {how} by {strike.commit[:7]} (\"{strike.subject[:70]}\")"))
+            lines.append(plain(f"  - #{strike.pr.number} {cut(strike.pr.title, 70)}: {how} by {strike.commit[:7]} (\"{cut(strike.subject, 70)}\")"))
         clean = [pr for pr in record.merged if pr.number not in struck]
         if clean:
             lines.append("- Not reverted or fixed: " + ", ".join(f"#{pr.number}" for pr in clean[-15:]))

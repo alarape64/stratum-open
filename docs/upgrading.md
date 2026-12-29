@@ -24,7 +24,7 @@ To use them now, pin the Action to a commit on `main` instead of the release.
 
 ## After 0.3.0
 
-When the next release is out, five things need your attention.
+When the next release is out, six things need your attention.
 
 **The queue updates more often.** If you copied [the example workflow](../examples/stratum.yml), copy these changes from it:
 
@@ -39,7 +39,9 @@ Uncomment the last two together. `triage-queue: false` without the `queue` job s
 
 **The App's model key.** If you run the App, `STRATUM_MODEL_API_KEY` isn't sent to a server that only a repo's `review.endpoint` names. Set `STRATUM_MODEL_ENDPOINT` to that server, or use [`review.provider`](models.md#a-hosted-model) in the repo's policy.
 
-**Reviews with `gpt-oss` get slower and better.** They go from about 3.5 to 11.5 minutes. To keep the old behavior, [turn the two settings off](models.md#a-faster-review).
+**The App's database.** If you run the App, stop it and copy its database before you upgrade: `/data/stratum.db` in the container, and `/data/stratum.db-wal` if it's there, which holds the newest entries. The new release changes the file's format when it first starts, and 0.3.0 can't open it after that. To go back, delete the `stratum.db` files the new release left before you put the copy back.
+
+**Reviews with `gpt-oss` get slower and better.** They go from about 3.5 to 11.5 minutes. In a copied workflow, also raise the `stratum` job's `timeout-minutes` from 60 to 90: a job stopped at that limit posts no model review. To keep the old behavior, [turn the two settings off](models.md#a-faster-review).
 
 **The output of `replay --json` changes.** `ci` becomes text (`"passed"`, `"failed"`, `"pending"`, `"held"` or `"none"`), or `null` when [it isn't known](try-it.md#what-a-replay-cant-tell-you), and `linked_issues` can hold text such as `"acme/other#5"` as well as numbers.
 

@@ -285,6 +285,19 @@ def wait_for(condition, seconds=10):
     assert condition()
 
 
+def test_the_jobs_of_one_pr_run_in_the_order_they_came(tmp_path, monkeypatch):
+    server, ran = make_server(tmp_path, monkeypatch), []
+    server.run = lambda event, payload: ran.append(payload["comment"]["body"])  # type: ignore[method-assign]
+    for n, command in enumerate(("/stratum mute code/sql", "/stratum unmute code/sql")):
+        body = {"action": "created", "installation": {"id": 1}, "repository": {"full_name": "acme/widget"}, "issue": {"number": 7, "pull_request": {}},
+                "comment": {"id": n + 1, "body": command}}
+        call(server, json.dumps(body).encode(), event="issue_comment", delivery=str(n))
+    server._queue.put(server._queue.get())  # as a worker does with a job whose PR another one is busy with
+    start_worker(server, monkeypatch)
+    wait_for(lambda: len(ran) == 2)
+    assert ran == ["/stratum mute code/sql", "/stratum unmute code/sql"]
+
+
 def test_a_job_queued_when_the_app_is_uninstalled_leaves_no_row(tmp_path, monkeypatch):
     server = make_server(tmp_path, monkeypatch)
     server.auth = GoneAuth()
@@ -634,15 +647,25 @@ def test_a_token_github_doesnt_renew_is_used_until_it_runs_out(fake_github, monk
         raise requests.ConnectionError("no route")
 
     monkeypatch.setattr(time, "time", lambda: clock() + 56 * 60)
-    fake_github.fail("POST", r"/app/installations/1/access_tokens", 502)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    fake_github.fail("POST", r"/app/installations/1/access_tokens", 502, times=3)  # the client's three tries
     assert auth.token(1) == first
     with monkeypatch.context() as patch:
-        patch.setattr(auth.session, "post", offline)
+        patch.setattr(requests.Session, "request", offline)
         assert auth.token(1) == first
         patch.setattr(time, "time", lambda: clock() + 61 * 60)
         with pytest.raises(requests.ConnectionError):  # it has run out by now
             auth.token(1)
     assert auth.token(1) == "ghs_the_next_token"  # each call tries again
+
+
+def test_one_502_on_what_the_app_asks_as_itself_costs_no_job(fake_github, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    auth = AppAuth("1", _private_key(), api=fake_github.url)
+    fake_github.fail("POST", r"/app/installations/1/access_tokens", 502)
+    assert auth.token(1) == fake_github.token
+    fake_github.fail("GET", "^/app$", 502)
+    assert auth.bot_login() == "stratum[bot]"
 
 
 @pytest.mark.parametrize("operators, sent", [(True, "Bearer the-operators-key"), (False, None)])
@@ -694,9 +717,9 @@ def test_the_clone_and_its_token_go_to_the_server_whose_api_is_used(tmp_path, mo
     assert all(f"{server_url}/acme/widget.git" in args for args in with_token)
 
 
-def test_a_default_branch_with_no_commit_in_the_window_is_still_checked_out(tmp_path, monkeypatch):
-    """`--shallow-since` selects nothing on a quiet branch and git fails; the
-    clone (or the fetch into it) then takes the newest commit alone."""
+@pytest.fixture
+def cloning(tmp_path, monkeypatch):
+    """A server whose clone of acme/widget comes from a local repo, with `git` and `commit` to change that one."""
     origin = tmp_path / "origin"
     (tmp_path / "gitconfig").write_text("")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
@@ -719,10 +742,17 @@ def test_a_default_branch_with_no_commit_in_the_window_is_still_checked_out(tmp_
 
     git("init", "--quiet", "--initial-branch=main", str(origin))
     commit("first.py", "2025-01-01T12:00:00+00:00")
-    commit("app.py", "2025-01-02T12:00:00+00:00")
     logs: list[str] = []
     monkeypatch.setattr(Server, "_purge_loop", lambda self: None)
     server = Server(StubAuth(), SECRET.decode(), SQLiteStorage(str(tmp_path / "s.db")), str(tmp_path / "repos"), env={}, workers=0, log=logs.append)
+    return SimpleNamespace(server=server, git=git, commit=commit, logs=logs)
+
+
+def test_a_default_branch_with_no_commit_in_the_window_is_still_checked_out(cloning):
+    """`--shallow-since` selects nothing on a quiet branch and git fails; the
+    clone (or the fetch into it) then takes the newest commit alone."""
+    server, git, commit, logs = cloning.server, cloning.git, cloning.commit, cloning.logs
+    commit("app.py", "2025-01-02T12:00:00+00:00")
 
     path = server.checkout("acme/widget", "token", "main", 30)
     assert path and sorted(os.listdir(path)) == [".git", "app.py", "first.py"], logs
@@ -735,6 +765,26 @@ def test_a_default_branch_with_no_commit_in_the_window_is_still_checked_out(tmp_
     assert server.checkout("acme/widget", "token", "main", 30) == path, logs
     assert git("-C", path, "log", "-1", "--format=%s") == "Add new.py"
     assert not logs
+
+
+@pytest.mark.parametrize("left", [".git/shallow.lock", ".git/index.lock", ".git/refs/heads/main.lock", "second.py"])  # the last: a file it had already checked out
+def test_a_clone_that_was_being_updated_when_the_server_stopped_is_updated_again(cloning, left):
+    path = cloning.server.checkout("acme/widget", "token", "main", 30)
+    with open(os.path.join(path, left), "w"):
+        pass
+    cloning.commit("second.py", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+    assert cloning.server.checkout("acme/widget", "token", "main", 30) == path, cloning.logs
+    assert cloning.git("-C", path, "log", "-1", "--format=%s") == "Add second.py" and not cloning.git("-C", path, "status", "--short")
+
+
+def test_a_broken_clone_leaves_the_repo_it_is_in_alone(cloning, tmp_path):
+    """`stratum-open serve` run inside a repo of the operator's keeps its clones there, in ./repos."""
+    path = cloning.server.checkout("acme/widget", "token", "main", 30)
+    cloning.git("init", "--quiet", "--initial-branch=main", str(tmp_path))
+    cloning.git("-C", str(tmp_path), "commit", "--quiet", "--allow-empty", "-m", "mine")
+    os.remove(os.path.join(path, ".git", "HEAD"))
+    assert cloning.server.checkout("acme/widget", "token", "main", 30) is None and "reviewing without history" in cloning.logs[-1]
+    assert cloning.git("-C", str(tmp_path), "log", "-1", "--format=%s") == "mine"
 
 
 def test_the_app_keeps_the_triage_queue_issue(fake_github, tmp_path, monkeypatch):

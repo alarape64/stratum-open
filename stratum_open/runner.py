@@ -642,8 +642,10 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         threads = publish.drop_doubles(gh, gh.review_threads(number), ctx.bot)
         # The early post's threads are left out, so what's chosen below is what it would be without them.
         posted_early = _early_threads(threads, early, ctx.bot) if early else {}
-        # One someone replied to is never deleted, so once its finding isn't reported it's closed as any other is.
-        posted_early = {fp: t for fp, t in posted_early.items() if fp in current or len(t["comments"]) == 1}
+        # One someone replied to is never deleted, so once its finding isn't reported it's closed as any other is. One whose
+        # check didn't read its file this time (a command's job has no checkout for go vet) stays, as any other does.
+        posted_early = {fp: t for fp, t in posted_early.items() if fp in current or len(t["comments"]) == 1
+                        and t["path"] not in (skipped_by(publish.thread_marker(t, ctx.bot)[1], engine.unchecked) or ())}
         threads = [t for t in threads if not any(t is e for e in posted_early.values())]
         publish.move_threads(gh, threads, moved, bot=ctx.bot, log=ctx.log)
         saved_before = {f.get("fingerprint") for f in state.findings}
@@ -651,6 +653,8 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         renamed = {f.old_path: f.path for f in files if f.old_path}
         for thread in threads:  # checks run on every push, so a check's finding that's gone is fixed
             marker = publish.thread_marker(thread, ctx.bot)
+            if marker and not marker[1].startswith("model:") and (marker[0] in state.ignored or marker[1] in state.ignored_rules):
+                gone.setdefault(marker[0], "Ignored on this PR.")  # whether or not its check ran this time
             if (marker and marker[1] in LOOKUP_RULES and marker[0] not in saved_before
                     and any(f"{in_code(name)} " in thread["comments"][0]["body"] for name in engine.unanswered)):
                 continue  # it wasn't there to be repeated (an older release's state, or a full one), so nothing says it's fixed

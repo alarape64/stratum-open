@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from stratum_open.policy import _CHOICES, _META, Policy
+from stratum_open.storage import SCHEMA_VERSION
 
 ROOT = Path(__file__).parent.parent
 DOCS = ROOT / "docs"
@@ -92,6 +93,12 @@ def test_the_checks_page_has_every_rule():
     assert not sorted(listed - rules), "the page has rules the code doesn't"
 
 
+def test_the_checks_page_says_that_a_malicious_package_needs_a_maintainer():
+    """triage.md sends readers there for the findings that make a PR "needs a maintainer"."""
+    [said] = [line for line in page("checks.md").splitlines() if line.startswith("`deps/malicious`")]
+    assert "needs a maintainer" in said
+
+
 def test_the_command_line_page_has_every_command_and_review_option():
     source = (ROOT / "stratum_open" / "cli.py").read_text(encoding="utf-8")
     text = page("cli.md")
@@ -117,6 +124,18 @@ def test_the_configuration_page_has_every_environment_variable():
 
 
 # ── links ────────────────────────────────────────────────────────────────
+
+
+def test_the_upgrading_page_says_to_copy_the_apps_database_first():
+    """0.3.0 reads schema version 1 and refuses a newer one, and the first start after it converts the file. A server that's
+    stopped leaves its last writes, all of them in a small database, in the -wal file."""
+    assert SCHEMA_VERSION > 1 and "copy its database" in page("upgrading.md") and "`/data/stratum.db-wal`" in page("upgrading.md")
+
+
+def test_the_upgrading_page_gives_the_examples_time_limit():
+    """0.3.0's example stopped the job after 60 minutes, and gpt-oss:20b's reviews take about three times as long now."""
+    limit = yaml.safe_load((ROOT / "examples" / "stratum.yml").read_text(encoding="utf-8"))["jobs"]["stratum"]["timeout-minutes"]
+    assert f"`timeout-minutes` from 60 to {limit}" in page("upgrading.md")
 
 
 def slug(heading: str) -> str:

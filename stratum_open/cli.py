@@ -124,15 +124,23 @@ def main(argv: list[str] | None = None) -> int:
         "replay": _replay, "gitlab": _gitlab, "mcp": _mcp,
     }[args.command]
     # Exit codes: 0 done; 1 a usage problem, or `review --local` found something at --fail-on or worse (critical by default);
-    # 2 GitHub or the network refused (the message says what); 130 stopped with Ctrl-C.
+    # 2 GitHub or the network refused (the message says what); 130 stopped with Ctrl-C; 141 what reads the output has gone.
     try:
-        return command(args)
+        code = command(args)
+        print(end="", flush=True)  # here, or a reader that's gone is noticed only as Python exits
+        return code
+    except BrokenPipeError:  # piped to `head`, say, which has read enough
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # for what Python still writes as it exits
+        return 141
     except GitHubError as exc:
         print(f"{exc}. {_github_hint(exc.status)}".strip(), file=sys.stderr)
         return 2
     except requests.RequestException as exc:
         print(f"Couldn't reach {_host(exc)}: {type(exc).__name__}. Check the network, the URL and any proxy, then try again.", file=sys.stderr)
         return 2
+    except sqlite3.Error as exc:  # `data`, on a database that's busy, on a full disk or not this user's to write
+        print(f"Couldn't use the database: {exc}.", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("Stopped.", file=sys.stderr)
         return 130
@@ -141,14 +149,21 @@ def main(argv: list[str] | None = None) -> int:
 def _printable_output() -> None:
     """A model's text can hold any character; a pipe on Windows may only take
     cp1252. Print what can be printed and escape the rest, rather than die
-    on the first arrow or emoji."""
+    on the first arrow or emoji. On stdout, control characters are escaped
+    too. stderr has Python's own colors, so there it's done where a file is named."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             try:
                 reconfigure(errors="backslashreplace")
+                if stream is sys.stdout:
+                    stream.write = lambda text, out=stream: type(out).write(out, _escaped(text))
             except (ValueError, OSError):  # a closed or exotic stream
                 pass
+
+
+def _escaped(text: str) -> str:
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", lambda char: f"\\x{ord(char[0]):02x}", text)
 
 
 def _github_hint(status: int) -> str:
@@ -184,6 +199,8 @@ def _review(args) -> int:
         sys.exit("--checkout is empty: give the folder of a clone of the PR's repo, or leave it out.")
     if args.checkout is not None and not _has_history(args.checkout):
         sys.exit(f"Couldn't read {args.checkout}: is it a git checkout with a commit?")
+    if args.checkout is not None:  # a folder inside the clone means the clone: the files are named from its top. A bare one has none.
+        args.checkout = (_git_or_none(args.checkout, "rev-parse", "--show-toplevel") or args.checkout).strip()
     from stratum_open.checks.dependencies import PackageLookup
     from stratum_open.github.api import GitHub
     from stratum_open.runner import Context, checkout_ref, load_context_policy, review_pull
@@ -196,7 +213,7 @@ def _review(args) -> int:
     ctx = Context(
         gh=gh, policy=policy, model=None if args.no_model else model_from_policy(policy), bot=bot or "-", default_branch=default_branch,
         checkout=args.checkout, history_ref=checkout_ref(args.checkout, default_branch) if args.checkout else "HEAD",
-        lookup=PackageLookup(), log=lambda line: print(line, file=sys.stderr),
+        lookup=PackageLookup(), log=lambda line: print(_escaped(line), file=sys.stderr),
     )
     outcome = review_pull(ctx, int(match.group(2)), full=args.full, post=args.post)
     if outcome.status == "dry-run":
@@ -243,7 +260,7 @@ def _review_local(args, base: str) -> int:
             print(f"What this changes: {result.review.summary}\n")
     (_print_short if args.staged else _print_findings)(result.findings)
     for note in result.check_notes + (_missing_tools(result.policy, files) if args.staged else []):
-        print(note, file=sys.stderr)
+        print(_escaped(note), file=sys.stderr)
     _write_sarif(args.sarif, result.findings)
     _write_json(args.json, result.findings)
     return 1 if any(severity_rank(f.severity) >= severity_rank(args.fail_on) for f in result.findings) else 0
@@ -647,6 +664,8 @@ def _days(value: str) -> int:
 def _data(args) -> int:
     from stratum_open.storage import SQLiteStorage
 
+    if args.repo is not None and not args.repo.strip():  # an unset variable in a script; without a repo, `delete --feedback` is for all of them
+        sys.exit("--repo is empty: name the repo as owner/name, or leave it out.")
     if not Path(args.db).exists():
         sys.exit(f"No database at {args.db}. Only the GitHub App stores data; the Action and the CLI keep nothing.")
     try:

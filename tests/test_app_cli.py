@@ -141,6 +141,16 @@ def test_the_command_is_stratum_open_not_hosted_stratums_stratum():
     assert scripts == {"stratum-open": "stratum_open.cli:main"}
 
 
+def test_a_reader_that_stops_early_gets_no_traceback(tmp_path):
+    """`stratum-open review --local main | head`: the pipe closes before everything is printed."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    done = subprocess.run([sys.executable, "-m", "stratum_open", "policy", "check"], cwd=tmp_path, stdout=writer, stderr=subprocess.PIPE,
+                          env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1])})
+    os.close(writer)
+    assert (done.returncode, done.stderr) == (141, b"")
+
+
 def test_policy_check(tmp_path, capsys):
     good = tmp_path / "good.yml"
     good.write_text("review:\n  max_inline_comments: 4\n")
@@ -350,8 +360,9 @@ def test_pr_review_takes_a_checkout_that_was_only_fetched(committed, tmp_path, m
     assert called == [(str(fetched), "refs/remotes/origin/main")]
 
 
-@pytest.mark.parametrize("use_checkout", [False, True])
+@pytest.mark.parametrize("use_checkout", [None, ".", "sub"])
 def test_pr_review_keeps_optional_valid_checkout(committed, monkeypatch, use_checkout):
+    """A folder inside the clone stands for the clone: read as the top, it would have no CODEOWNERS and no modules."""
     from types import SimpleNamespace
     from fakes import FakeGitHub
 
@@ -368,7 +379,8 @@ def test_pr_review_keeps_optional_valid_checkout(committed, monkeypatch, use_che
     monkeypatch.setattr("stratum_open.runner.review_pull", review_pull)
     args = ["review", "acme/widget#7", "--no-model"]
     if use_checkout:
-        args.extend(["--checkout", str(repo)])
+        (repo / "sub").mkdir()
+        args.extend(["--checkout", str(repo / use_checkout)])
     assert cli.main(args) == 0
     assert called == [(str(repo) if use_checkout else None, 7, False)]
 
@@ -427,6 +439,18 @@ def test_a_lone_carriage_return_hides_no_line(committed, capsys, after):
     git("commit", "-q", "-m", "Add a key")
     assert cli.main(["review", "--local", "main", "--no-model"]) == 1
     assert "keys.py:3  CRITICAL" in capsys.readouterr().out
+
+
+def test_control_characters_are_printed_as_text(committed, capsys):
+    repo, git = committed
+    (repo / "a\x1b[1mb\r.py").write_text('API_KEY = "sk-live-0123456789abcdef0123"\n', encoding="utf-8")
+    (repo / "c\x1b[1m.py").write_bytes(b"x = 1\0\n")  # named in a note, on stderr
+    git("add", ".")
+    cli.main(["review", "--staged", "--no-model"])
+    git("commit", "-q", "-m", "odd names")
+    cli.main(["review", "--local", "HEAD~1", "--no-model"])
+    out, err = capsys.readouterr()
+    assert out.count(r"a\x1b[1mb\x0d.py:1") == 2 and err.count(r"`c\x1b[1m.py`") == 2 and "\x1b" not in out + err
 
 
 @pytest.mark.parametrize("fail_on, code", [(None, 0), ("low", 1), ("medium", 1), ("high", 1), ("critical", 0)])
@@ -872,6 +896,17 @@ def test_data_commands(tmp_path, capsys):
         cli.main(["data", "delete", "--db", str(tmp_path / "missing.db"), "--feedback"])
 
 
+@pytest.mark.parametrize("args", [["delete", "--feedback"], ["purge", "--days", "1"]])
+def test_data_with_an_empty_repo_deletes_nothing(tmp_path, args):
+    """`--repo "$REPO"` with REPO unset isn't a request to delete every repo's votes."""
+    db = str(tmp_path / "s.db")
+    storage = SQLiteStorage(db)
+    storage.record_vote("acme/widget", "model:t", "f" * 12, 1, "mona", -1)
+    with pytest.raises(SystemExit, match="--repo is empty"):
+        cli.main(["data", *args, "--db", db, "--repo", ""])
+    assert storage.rule_votes("acme/widget") == {"model:t": (0, 1)}
+
+
 def test_data_on_a_file_that_isnt_a_database_or_is_newer(tmp_path):
     junk = tmp_path / "junk.db"
     junk.write_text("not a database " * 100)
@@ -883,6 +918,18 @@ def test_data_on_a_file_that_isnt_a_database_or_is_newer(tmp_path):
         with pytest.raises(SystemExit) as exit_:
             cli.main(["data", "export", "--db", str(db), "--repo", "acme/widget"])
         assert str(exit_.value).startswith(f"Couldn't open the database at {db}: ")
+
+
+def test_data_on_a_database_that_is_busy_says_so(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "s.db"
+    SQLiteStorage(str(db)).close()
+
+    def busy(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(SQLiteStorage, "purge", busy)
+    assert cli.main(["data", "purge", "--db", str(db)]) == 1
+    assert capsys.readouterr().err == "Couldn't use the database: database is locked.\n"
 
 
 @pytest.mark.parametrize("days, message", [("0", "must be between 1 and 36500"), ("999999", "must be between 1 and 36500"),
@@ -1221,6 +1268,15 @@ def test_the_review_goes_on_when_reading_reactions_fails(server, monkeypatch):
     assert logged == ["acme/widget#11: couldn't read reactions: ConnectionError: Connection reset by peer"]
 
 
+def test_the_review_goes_on_when_the_votes_cant_be_stored(server, jobs, monkeypatch):
+    def locked(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("stratum_open.app.collect_votes", locked)
+    server.run("pull_request", json.loads(pr_event()))
+    assert server.storage.export("acme/widget")["jobs"][-1]["outcome"] == "published"
+
+
 def test_triage_post_with_a_personal_token_edits_its_own_queue_issue(monkeypatch, capsys):
     from fakes import FakeGitHub
 
@@ -1356,6 +1412,17 @@ def test_a_command_rebuilds_the_queue_only_when_it_can_have_changed_a_label(serv
                "issue": {"number": 7, "pull_request": {}}, "comment": {"id": 9, "body": "/stratum review"}}
     server.run("issue_comment", payload)
     assert ("acme/widget" in server._rebuilds) is rebuilt
+
+
+@pytest.mark.parametrize("draft", [False, True])  # a draft isn't reviewed
+def test_the_queue_is_rebuilt_after_a_job_that_cant_be_logged(server, jobs, monkeypatch, draft):
+    def full(*args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(server.storage, "record_job", full)
+    with pytest.raises(sqlite3.OperationalError):
+        server.run("pull_request", json.loads(pr_event(draft=draft)))
+    assert list(server._rebuilds) == ["acme/widget"]
 
 
 def test_uninstalling_drops_the_repos_queue_rebuild(server, jobs):

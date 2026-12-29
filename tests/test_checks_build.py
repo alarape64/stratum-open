@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -555,6 +556,49 @@ def test_the_early_post_refuses_a_fork_too(monkeypatch, tmp_path):
     policy = parse_policy("review:\n  early_checks: true\nchecks:\n  go_vet: true\n")
     post_early(Context(gh=gh, policy=policy, model=None, bot="stratum[bot]", head_checkout=str(tmp_path), log=lambda line: None), 7)
     assert "go vet didn't run: the PR comes from a fork" in gh.issue_comments_[7][-1]["body"]
+
+
+def test_an_early_comment_of_a_build_stays_when_a_command_with_no_checkout_redraws_the_pr(monkeypatch, tmp_path):
+    from test_early_checks import GitHub as EarlyGitHub
+
+    from stratum_open.runner import post_early
+
+    installed(monkeypatch, "go")
+    root = go_module(tmp_path)
+    fake_run(monkeypatch, (0, vet_report(root, ("printf", "a.go", 7, "wrong type string")), ""))
+    head = committed(root)
+    gh = EarlyGitHub(diff=new_file("a.go", GO_FILE), head=head)
+    gh.pull(7)["head"]["repo"] = {"full_name": "acme/widget"}
+    policy = parse_policy("review:\n  early_checks: true\nchecks:\n  go_vet: true\n")
+    ctx = Context(gh=gh, policy=policy, model=None, bot="stratum[bot]", log=lambda line: None)
+    post_early(replace(ctx, head_checkout=str(root)), 7)
+    [comment] = gh.review_comments_
+    review_pull(ctx, 7, retry=False)  # an ignore's, while the model reads the PR
+    assert gh.deleted == [] and gh.review_comments_ == [comment] and not gh.threads[0]["resolved"]
+
+
+@pytest.mark.parametrize("ignored", [{"fingerprint": True}, {"rule": "go-vet/printf"}])
+def test_an_ignored_early_comment_of_a_build_is_closed_by_a_job_with_no_checkout(monkeypatch, tmp_path, ignored):
+    from test_early_checks import GitHub as EarlyGitHub
+
+    from stratum_open.github import commands
+    from stratum_open.runner import post_early
+
+    monkeypatch.setattr(commands, "_pause", lambda seconds: None)
+    installed(monkeypatch, "go")
+    root = go_module(tmp_path)
+    fake_run(monkeypatch, (0, vet_report(root, ("printf", "a.go", 7, "wrong type string")), ""))
+    head = committed(root)
+    gh = EarlyGitHub(diff=new_file("a.go", GO_FILE), head=head)
+    gh.pull(7)["head"]["repo"] = {"full_name": "acme/widget"}
+    policy = parse_policy("review:\n  early_checks: true\nchecks:\n  go_vet: true\n")
+    ctx = Context(gh=gh, policy=policy, model=None, bot="stratum[bot]", log=lambda line: None)
+    post_early(replace(ctx, head_checkout=str(root)), 7)
+    root_id = gh.review_comments_[0]["id"]
+    if "rule" not in ignored:
+        gh.reply(7, root_id, "/stratum ignore")
+    commands._ignore(ctx, 7, ignored.get("rule", ""), None if "rule" in ignored else root_id, print)
+    assert "**Ignored on this PR.**" in gh.threads[0]["comments"][0]["body"]
 
 
 def test_a_build_never_gets_the_jobs_tokens(monkeypatch, tmp_path):
