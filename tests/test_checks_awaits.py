@@ -238,6 +238,16 @@ def test_a_task_that_is_kept_as_one_needs_no_await(lines, expected):
     (["if iscoroutinefunction(h):", "    await h(1)", "else:", "    h = sync_to_async(h)", "    h(1)"], [7]),
     (["if self.ready:", "    return await h(1)", "return h(1)"], [5]),
     (["if iscoroutinefunction(h.run):", "    await h.run(1)", "else:", "    h = h.inner", "    h.run(1)"], [7]),
+    # A flag that says so, for what's awaited on its other side.
+    (["if is_sync:", "    r = h(1)", "else:", "    r = await h(1)", "return r"], []),
+    (["if self._is_async:", "    return await h(1)", "return h(1)"], []),
+    (["if not is_coroutine:", "    return h(1)", "return await h(1)"], []),
+    (["return await h(1) if self.async_ else h(1)"], []),
+    (["if isinstance(h, httpx.AsyncClient):", "    r = await h.get(1)", "else:", "    r = h.get(1)", "return r"], []),
+    (["if is_async:", "    return h(1)", "return await h(1)"], [4]),
+    (["if is_async:", "    await h(1)", "else:", "    self.g(1)", "await self.g(1)"], [6]),
+    (["if isinstance(h, AsyncClient):", "    await self.g(h)", "else:", "    self.g(h)"], [6]),
+    (["if is_async and self.ready:", "    return await h(1)", "return h(1)"], [5]),
 ])
 def test_a_function_that_was_found_not_to_be_a_coroutine_function_needs_no_await(lines, expected):
     assert [n for n, _ in flagged("class Hooks:\n    async def call(self, h):\n        " + "\n        ".join(lines))] == expected
@@ -303,6 +313,22 @@ async def outer(store):
     await store.put(1)
     return callback
 """) == []
+
+
+def test_an_object_that_can_be_awaited_neednt_be():
+    # Scrapy's `await Request(url)` gives the response, and the `Request` itself is what a spider mostly hands on.
+    assert flagged("""
+async def parse(self, response):
+    page = await Request(response.url)
+    request = Request(response.url, priority=1)
+    request.meta["page"] = page
+    return Request(page.url)
+""") == []
+    assert flagged("""
+async def parse(self, response):
+    page = await Request(response.url)
+    Request(page.url)
+""") == [(3, "`Request()` isn't awaited")]
 
 
 def test_self_attributes_count_only_within_their_own_class():
@@ -637,6 +663,46 @@ async def two():
     add()
 """
     assert flagged(text("rows.append(1)")) == [] and [n for n, _ in flagged(text("return sleep(1)"))] == [9]
+
+
+def test_a_parameter_or_a_variable_is_another_function_in_each_that_has_it():
+    assert flagged("""
+async def call(func, client):
+    await client.get(1)
+    return await func()
+
+async def call_plain(func, client):
+    client.get(1)
+    return func()
+
+def timed(func):
+    async def wrapper():
+        return func()
+    return wrapper
+
+async def call_twice(func):
+    async def first():
+        await func()
+    func()
+
+async def call_all(hooks):
+    for hook in hooks:
+        await hook()
+
+async def call_all_plain(hooks):
+    for hook in hooks:
+        hook()
+
+async def load():
+    await fetch()
+
+async def load_later():
+    def through(fetch):
+        return fetch
+    fetch()
+""") == [(6, "`client.get()` isn't awaited"), (17, "`func()` isn't awaited"), (33, "`fetch()` isn't awaited")]
+    files = edited(["    return await func()"], ["    return func()"])
+    assert [f.line_start for f in awaits.check(files, {"app.py": "async def call(func):\n    return func()\n"})] == [2]
 
 
 def test_unparseable_files_and_other_languages_are_skipped():

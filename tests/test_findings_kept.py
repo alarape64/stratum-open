@@ -1845,6 +1845,77 @@ def test_what_another_review_wrote_while_this_one_posted_its_comments_stays():
     assert (pr.gh.labels[7], pr.gh.checks[-1]["conclusion"]) == (["triage: needs work"], "failure")
 
 
+def test_a_review_leaves_the_summary_of_a_newer_commit_written_while_it_posted_its_comments():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review()
+
+    def push():
+        pr.push(new_file("app/a.py", *SHELL), "app/a.py")
+        pr.review()
+
+    before(pr, "create_review", push)
+    assert review_pull(pr.ctx(DIVISION), 7, full=True).status == "superseded"
+    assert (pr.state().reviewed, [f["rule"] for f in pr.state().findings]) == (pr.gh.pulls[7]["head"]["sha"], ["code/shell"])
+    assert pr.gh.labels[7] == ["triage: needs work"]
+    pr.review()
+    assert pr.threads() == [("Command run through a shell", ""), ("Division by zero", "Resolved: the review no longer reports this.")]
+
+
+def test_a_finding_a_newer_commits_review_posted_meanwhile_too_keeps_one_comment():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review()
+
+    def push():
+        pr.push(new_file("app/a.py", *TOTAL, "print(n)"), "app/a.py")
+        pr.review(DIVISION)
+
+    before(pr, "create_review", push)
+    pr.review(DIVISION, full=True)
+    assert pr.state().reviewed == pr.gh.pulls[7]["head"]["sha"] and pr.threads() == OPEN[:1]
+
+
+@pytest.mark.parametrize("call, status", [("pull", "published"), ("review_threads", "superseded")])
+def test_a_review_ends_when_github_fails_while_it_looks_for_a_newer_commits(call, status):
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review()
+
+    def fail(*args):
+        raise GitHubError(502, "Bad Gateway")
+
+    def push():
+        pr.push(new_file("app/a.py", *TOTAL, "print(n)"), "app/a.py")
+        pr.review(DIVISION)
+        before(pr, "issue_comments", lambda: before(pr, call, fail))
+
+    before(pr, "create_review", push)
+    assert review_pull(pr.ctx(DIVISION), 7, full=True).status == status
+
+
+def test_the_label_is_a_newer_commits_when_its_review_ends_before_an_older_one_sets_its_own():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    for call in ("pull", "issue_comments"):  # answers, which a later change doesn't reach
+        setattr(pr.gh, call, lambda number, read=getattr(pr.gh, call): copy.deepcopy(read(number)))
+    pr.review()
+
+    def push():
+        pr.push(new_file("app/a.py", *TOTAL[:2]), "app/a.py")
+        pr.review()
+
+    before(pr, "add_labels", push)
+    pr.review(DIVISION, full=True)
+    assert (pr.state().reviewed, pr.state().triage["key"]) == (pr.gh.pulls[7]["head"]["sha"], "ready")
+    assert pr.gh.labels[7] == [READY]
+
+
+def test_the_label_is_an_ignores_when_it_ends_before_the_review_sets_its_own():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    for call in ("pull", "issue_comments"):  # answers, which a later change doesn't reach
+        setattr(pr.gh, call, lambda number, read=getattr(pr.gh, call): copy.deepcopy(read(number)))
+    before(pr, "add_labels", lambda: pr.comment("/stratum ignore", reply_to="Division by zero"))
+    pr.review(DIVISION)
+    assert (pr.state().triage["key"], pr.gh.labels[7]) == ("ready", [READY])
+
+
 def test_a_review_that_writes_its_summary_again_keeps_what_it_knew_only_from_another_ones_comment():
     """The other's summary came after its comment, which this one had closed as nothing it knew of."""
     pr = PR(new_file("app/a.py", *TOTAL))

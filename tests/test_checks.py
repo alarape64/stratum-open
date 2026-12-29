@@ -121,6 +121,8 @@ def test_secrets_are_critical(line):
     ("docker-compose.yml", 'internal_password: "THE_INTERNAL_SERVICE_PASSWORD"'),
     ("a.ts", "const secret = 'k7qp2zxw9mlr4/bk7qp2zxw9mlr4';"),
     ("a.ts", "const password = 'correct-horse/battery-staple';"),
+    ("a.ts", "const password = 'correct-horse/battery.staple';"),
+    ("a.ts", r"const password = 'q7Kx2\\Dw92mZ4v';"),
     ("a.vue", '<user-form password="9f8e7d6c5b4a3210" />'),
     ("a.vue", "login({ user, password: '9f8e7d6c5b4a3210' })"),
     ("a.py", 'password = "默认密码：9f8e7d6c5b4a3210。"'),
@@ -162,9 +164,18 @@ def test_a_secret_is_found_in_each_languages_own_declaration(path, line):
     ("a.go", 'const certificatePassword = "AZURE_CLIENT_CERTIFICATE_PASSWORD"'),
     ("a.ts", "'sasl.password': 'KAFKA_WAREHOUSE_PRODUCER_SASL_PASSWORD',"),
     ("a.ts", "clientSecret: '__PROVIDER_GOOGLE_ADS_APP_CLIENT_SECRET',"),
+    # The path of a setting, or of a text on a page.
+    ("a.ts", "accountRecoveryToken: 'settings.account_recovery_token',"),
+    ("A.java", 'public static final String OAUTH_REFRESH_TOKEN = "fs.azure.account.oauth2.refresh.token";'),
+    ("A.java", 'public static final String OAUTH_USER_PASSWORD = "fs.azure.account.oauth2.user.password";'),
+    ("A.java", 'String EXTRA_PASSWORD = "org.app.extra.PASSWORD";'),
+    ("a.ts", "confirmPassword: 'settings.security.confirmPassword',"),
     # A page's address.
     ("a.ts", "GUEST_TOKEN: 'api/v1/security/guest_token/',"),
     ("a.ts", "resetPassword: 'auth/reset-password/:token',"),
+    ("a.ts", "resetPassword: 'emails/reset-password.html',"),
+    ("a.py", 'private_key = "certs/server.key"'),
+    ("a.py", 'private_key = "certs/server.p12"'),
     # Where the secret is kept, and OAuth's name for a kind of token.
     ("application.yml", 'private-key: "classpath:client.key"'),
     ("application.yml", 'password: "file:/run/secrets/db-1"'),
@@ -235,9 +246,22 @@ def test_docs_naming_the_private_key_format_are_not():
     'POSTHOG_API_KEY = "phc_' + "k7Qp2ZxW9mLr4TvBk7Qp2ZxW9m" + '"',
     # A text on a page.
     '"Password": "รหัสผ่าน",',
+    '"forgotPassword": "Забыли-пароль?",',
     '"InvalidPassword": "密码长度必须大于%1$s个字符。",',
     '"PASSWORD": "密码长度在8到128之间且需包含至少一个大写字符，一个小写字符和一个数字。",',
     '"Enter Yacy Password": "Yacyパスワードを入力してください。",',
+    '"password": "Password:",',
+    r"jsonnet_token = r'[^\W\d]\w*'",
+    r"session_token = r'sess-[\da-f]{32}'",
+    r'my $ENCTOKEN = "=\\?[^?]*\\?[A-Za-z]\\?[^?]+\\?=";',
+    'const TOKEN = "([a-z]+)=1";',
+    'String password = "^(?=.*[0-9])(?=.*[a-z]).{8,20}$";',
+    '"newPassword": "请输入6-20位密码",',
+    r'"password": "\u5bc6\u7801",',
+    r'"password": "\u041f\u0430\u0440\u043e\u043b\u044c",',
+    r'"password": "\u8bf7\u8f93\u51656-20\u4f4d\u5bc6\u7801",',
+    '"password": "비밀번호는8자이상입력하세요",',
+    '"password": "รหัสผ่านอย่างน้อย8ตัวอักษร",',
     '"invalid_api_key": "[%key:common::config_flow::error::invalid_api_key%]",',
 ])
 def test_placeholders_and_lookups_are_not_secrets(line):
@@ -252,6 +276,16 @@ def test_placeholders_and_lookups_are_not_secrets(line):
     ("a.gemspec", 'token = "#{user}:#{hash}"'),
     ("Rakefile", 'token = "#{user}:#{hash}"'),
     ("sub/Gemfile", 'token = "#{user}:#{hash}"'),
+    ("a.ex", 'token = "#{prefix}-#{id}1"'),
+    ("a.exs", 'password: "pass#{System.unique_integer()}word1"'),
+    ("a.cr", 'token = "#{user}:#{hash}"'),
+    ("a.coffee", 'token = "#{user}:#{hash}"'),
+    ("a.dart", "final token = 'tok_$id-1';"),
+    ("a.dart", 'final token = "tok_$id-1";'),
+    ("build.gradle", 'token = "tok_$id-1"'),
+    ("a.ps1", '$token = "tok_$id-1"'),
+    ("a.pl", 'my $token = "tok_$id-1";'),
+    ("a.jl", 'token = "tok_$id-1"'),
     ("a.sh", 'kSecret="AWS4$AWS_SECRET_ACCESS_KEY"'),
     ("a.sh", 'kSecret="JDCLOUD2$JD_ACCESS_KEY_SECRET"'),
     ("a.sh", 'auth_token="x-access-token:$token"'),
@@ -267,6 +301,8 @@ def test_placeholders_and_lookups_are_not_secrets(line):
     ("a.py", "raise SyntaxError(f\"Unexpected token: '{self.peek().value:>10}'\")"),
     ("a.py", "raise SyntaxError(f\"Unexpected token: '{self.token['value']}'\")"),
     ("a.rb", "raise \"Unexpected token: '#{tok.inspect}'\""),
+    ("a.rb", "warn(\"unexpected token: '#{tk2.inspect}'\")"),
+    ("a.py", "raise SyntaxError(f\"Unexpected token: '{t1.value}'\")"),
     ("a.rb", "raise \"Unexpected token: '#{@tokens[i]&.value}'\""),
     ("a.rs", "panic!(\"unexpected token: '{token_kind}'\")"),
     ("a.php", "throw new ParseError(\"Unexpected token: '{$this->token}'\");"),
@@ -278,7 +314,7 @@ def test_a_string_that_only_joins_variables_is_not_a_secret(path, line):
 
 
 @pytest.mark.parametrize("path,line", [
-    # Only the string's own language fills it in, only between double quotes, and not after a backslash.
+    # Only the string's own language fills it in, only between double quotes (in Dart, single ones too), and not after a backslash.
     ("a.py", 'password = "abc$DEFG123"'),
     ("a.yml", 'password: "S3cr3t$abc9"'),
     ("a.js", 'password = "hunter2#{99}x"'),
@@ -287,6 +323,9 @@ def test_a_string_that_only_joins_variables_is_not_a_secret(path, line):
     ("a.sh", 'PASSWORD="Pa$$w0rd!23"'),
     ("a.rb", "password = 'hunter2#{99}x'"),
     ("Rakefile", "password = 'hunter2#{99}x'"),
+    ("a.pl", "my $password = 'hunter2$abc';"),
+    ("a.dart", "final password = 'hunter22';"),
+    ("a.dart", "final password = '9f8e7d6c5b4a3210$x';"),
     ("a.rb", 'password = "hunter2\\#{99}x"'),
     ("a.php", '$password = "Passw$1rd99";'),
     # And the rest of the string is still read.
@@ -298,6 +337,9 @@ def test_a_string_that_only_joins_variables_is_not_a_secret(path, line):
     ("a.py", 'token = "{a8f3k2l9q0w8e7r6}"'),
     ("a.py", 'password = "{Kq!vR#p' + 'LmZ-xW}"'),
     ("a.py", "raise SyntaxError(f\"Unexpected token: 'a8f3k2l9q0w8e7r6'\")"),
+    ("a.py", 'password = "{hunter22}"'),
+    ("config.json", r'"password": "q7Kx2\u003cw92mZ4v",'),
+    ("a.js", r"password: '\u0068\u0075\u006e\u0074\u0065\u0072\u0032\u0032',"),
 ])
 def test_a_password_that_only_looks_joined_or_is_next_to_a_variable_is_a_secret(path, line):
     only(run(diff(path, [line])), "code/secret")
@@ -513,6 +555,8 @@ def test_a_long_line_of_unfinished_tokens_is_read_in_one_pass(start):
     ("app.py", "exec(compile(source, name, 'exec'))"),
     ("web/app.js", "const value = eval(request.body.expr);"),
     ("web/app.ts", "const fn = new Function('a', body);"),
+    ("web/app.ts", "const fn = new Function(name, 'b', body);"),
+    ("web/app.js", "return new Function(this.source);"),
     # The same functions by another way.
     ("web/app.js", "window['eval'](cmd);"),
     ("web/app.js", 'self["eval"](cmd);'),
@@ -545,6 +589,10 @@ def test_running_strings_as_code_is_high(path, line):
     ("web/app.js", "(0, eval)('this');"),
     ("web/app.js", "self.eval(expression);"),  # often a method: `const self = this`
     ("web/app.js", "redis['eval'](script);"),
+    # A method or a type's member with that name.
+    ("web/app.js", "  async eval(script, keys = []) {"),
+    ("web/app.ts", "  eval(script: string): Promise<unknown>;"),
+    ("web/app.ts", "  eval (expression?: string): any"),
     ("web/app.ts", "function call(fn: Function) {"),
     ("web/app.js", "if (fn instanceof Function) (a, b);"),
     # A method of that name, and prose.
@@ -552,6 +600,8 @@ def test_running_strings_as_code_is_high(path, line):
     ("web/app.ts", "  Function(node: ESTree.Function): void;"),
     ("web/app.jsx", "<h2>Function (beta)</h2>"),
     ("web/app.jsx", "<th>Function(s)</th>"),
+    ("infra/api.ts", 'const resize = new Function(this, "Resize", { handler: "src/resize.handler" });'),
+    ("infra/api.ts", 'new Function(stack, "Resize", {'),
 ])
 def test_eval_lookalikes_are_not_flagged(path, line):
     assert "code/eval" not in rules(run(diff(path, [line])))
@@ -653,6 +703,9 @@ def test_other_shell_commands_in_go_are_not_flagged(lines):
     ("app.py", "x = eval(data)  # def eval", {"code/eval"}),
     ("app.py", "def eval(self, x): return eval(x)", {"code/eval"}),
     ("app.js", "eval(data) // function eval", {"code/eval"}),
+    ("app.js", "if (eval(data)) {", {"code/eval"}),
+    ("app.js", 'eval(") {" + data)', {"code/eval"}),
+    ("app.js", "eval(a ? b : data)", {"code/eval"}),
     # A regex's own slashes and quotes start no comment and no string.
     ("app.js", r'const s = p.replace(/\//g, "-"); eval(code)', {"code/eval"}),
     ("app.js", r'const s = p.replace(/\//g, "-"); child_process.exec(cmd)', {"code/shell"}),
@@ -749,8 +802,12 @@ def test_a_long_line_of_comments_is_read_fast(line, expected):
     (r"exec(\u0063ommand);", {"code/shell"}),
     ("exec(...args);", {"code/shell"}),
     ("  /^npm exec (.*)/,", set()),
+    ("  async exec ([action, ...args]) {", set()),
+    ("  execSync(command: string, options?: Options): string {", set()),
+    ("exec(command, function (error) {", {"code/shell"}),
+    ("if (exec(command)) {", {"code/shell"}),
 ])
-def test_exec_in_a_regex_runs_nothing(line, expected):
+def test_exec_in_a_regex_or_as_a_methods_name_runs_nothing(line, expected):
     assert set(rules(run(diff("tools/run.js", ["import { exec } from 'node:child_process';", line])))) & {"code/shell"} == expected
 
 
@@ -925,6 +982,14 @@ def test_a_secret_in_a_docstring_is_still_found():
     ("db.ts", "await prisma.$queryRaw`SELECT * FROM users ORDER BY ${order({ by }) && Prisma.raw(by)}`;"),
     # A tagged query joined to more text is still built from strings.
     ("db.ts", "await db.query(sql`SELECT * FROM users WHERE id = ${id}` + filter)"),
+    ("db.ts", "await sql.query(`SELECT * FROM users WHERE id = ${id}`)"),
+    ("Db.scala", 'val query = s"SELECT name FROM users WHERE id = ${id}"'),
+    ("Db.scala", 'val query = f"SELECT name FROM users WHERE id = ${id}%d"'),
+    ("Db.scala", 'sql"SELECT name FROM #${table} WHERE id = ${id}".as[String]'),
+    ("Db.scala", 'sql"SELECT name FROM ${Fragment.const(table)} WHERE id = ${id}"'),
+    ("Db.cs", 'var blogs = db.Blogs.FromSqlRaw($"SELECT * FROM Blogs WHERE Url = {url}");'),
+    ("Db.cs", 'var blogs = db.Blogs.FromSql($"SELECT * FROM Blogs WHERE Id = {id}" + filter);'),
+    ("Db.cs", 'DbHelper.ExecuteSql($"DELETE FROM Blogs WHERE Url = {url}");'),
     ("db.go", 'db.Query(fmt.Sprintf("SELECT * FROM users WHERE name = \'%s\'", name))'),
     ("db.py", 'cur.execute(f"SELECT {", ".join(names)} FROM users WHERE id = 1")'),
     ("db.ts", "name = name.replace(/'/g, ''); db.query(`SELECT * FROM users WHERE name = '${name}'`)"),
@@ -984,6 +1049,21 @@ def test_a_sql_tag_from_a_driver_is_trusted():
     ("db.ts", "await db.execute(sql`UPDATE users SET name = ${name} WHERE id = ${id}`);"),
     ("db.ts", "await db.query(SQL`SELECT * FROM users WHERE id = ${id}`);"),
     ("db.ts", "const q = Prisma.sql`SELECT * FROM users WHERE id = ${id}`;"),
+    # Other tags of the drivers' that do.
+    ("db.ts", "await pool.query(sql.type(user)`SELECT * FROM users WHERE id = ${id}`);"),
+    ("db.ts", "await pool.query(sql.type(z.object({ id: z.number() }))`SELECT id FROM users WHERE name = ${name}`);"),
+    ("db.ts", "const filter = sql.fragment`SELECT id FROM users WHERE id = ${id}`;"),
+    ("db.ts", "const d = await sql.query`SELECT * FROM users WHERE id = ${id}`;"),
+    # doobie, Slick, ScalikeJDBC and Anorm.
+    ("Db.scala", 'sql"SELECT name FROM users WHERE id = ${id}".query[String].option'),
+    ("Db.scala", 'val rename = sqlu"UPDATE users SET name = ${name} WHERE id = ${id}"'),
+    ("Db.scala", 'SQL"SELECT name FROM users WHERE id = ${id}".as(parser)'),
+    ("Db.scala", 'val filter = fr"SELECT id FROM users WHERE id = ${id}"'),
+    # Entity Framework Core takes the values out of the string it's given.
+    ("Db.cs", 'var blogs = await db.Blogs.FromSql($"SELECT * FROM Blogs WHERE Url = {url}").ToListAsync();'),
+    ("Db.cs", 'var blogs = db.Set<Blog>().FromSqlInterpolated($@"SELECT * FROM Blogs WHERE Url = {url}");'),
+    ("Db.cs", 'await db.Database.ExecuteSqlAsync($"UPDATE Blogs SET Url = {url} WHERE Id = {id}");'),
+    ("Db.cs", 'await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM Blogs WHERE Id = {id}", token);'),
     # Helpers that keep the values as bind parameters don't count as raw.
     ("db.ts", "await prisma.$queryRaw`SELECT * FROM users WHERE id IN (${Prisma.join(ids)})`;"),
     ("db.py", 'print(f"Select a file from {folder}")'),
@@ -2282,7 +2362,8 @@ def test_a_rust_files_text_from_before_the_push_says_nothing_of_its_new_lines():
     assert "code/secret" in rules(run(text, contents={"src/lib.rs": "#[cfg(test)]\nmod tests {\n    use super::*;\n}\n"}))
 
 
-@pytest.mark.parametrize("path", ["src/tests.rs", "src/test.rs", "src/net/http_test.rs", "shop/tests.py", "shop/user_tests.py", "e2e/run.sh", "src/fake_camera.rs", "src/camera_mock.rs"])
+@pytest.mark.parametrize("path", ["src/tests.rs", "src/test.rs", "src/net/http_test.rs", "shop/tests.py", "shop/user_tests.py", "e2e/run.sh", "src/fake_camera.rs", "src/camera_mock.rs",
+                                  "Shop.Tests/Users.cs", "src/Shop.IntegrationTests/Users.cs", "app/src/androidTest/kotlin/Users.kt", "Sources/LoginTests.swift"])
 def test_a_made_up_password_in_a_test_by_another_name_is_not_a_secret(path):
     for value in MADE_UP:
         assert secrets(path, [f'password = "{value}"']) == []
@@ -2290,7 +2371,8 @@ def test_a_made_up_password_in_a_test_by_another_name_is_not_a_secret(path):
         assert secrets(path, [f'password = "{value}"']) == [1]
 
 
-@pytest.mark.parametrize("path", ["src/latest.rs", "src/contests.py", "src/attest.rs", "src/protests/run.py", "src/fakes.rs", "src/fake_news.py", "mock_exam.ts", "test.py", "app/worker/test.py"])
+@pytest.mark.parametrize("path", ["src/latest.rs", "src/contests.py", "src/attest.rs", "src/protests/run.py", "src/fakes.rs", "src/fake_news.py", "mock_exam.ts", "test.py", "app/worker/test.py",
+                                  "Shop.Contests/Users.cs", "src/Latest.cs", "Shop/Tests.cs"])
 def test_a_path_that_only_looks_like_a_test_is_read_in_full(path):
     assert secrets(path, ['password = "hunter22"']) == [1]
 

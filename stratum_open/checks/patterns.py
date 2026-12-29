@@ -234,9 +234,10 @@ _PLACEHOLDER = re.compile(
     r"|^enc(?:rypted)?[\[(:]|^arn:"
     # A field that is filled in later: in a message (`Unexpected token: '{self.current}'`), a template, Ruby, PHP or Swift.
     # Of `'{token['kind']}'` the value ends at the inner quote.
-    r"|^(?:#?\{|\\\()[$@]{0,2}[a-z_]++(?:(?:[?&]?\.|->)[a-z_]++\d{0,2}|\[[\w.:-]*\]|\([a-z_.]*\))*+(?:![rsa])?(?::\W{0,3}\d{0,3}\w?)?[})[]$"
-    # A text kept elsewhere, in Home Assistant's `strings.json`, and a sentence in Chinese or Japanese.
-    r"|^\[%key:[\w:]+%\]$|^(?!.*[!-~]{6})[^。，、！？]*[。，、！？]"
+    r"|^(?:#?\{|\\\()[$@]{0,2}[a-z_]++(?:\d{1,2}(?=[?&]?\.))?(?:(?:[?&]?\.|->)[a-z_]++\d{0,2}|\[[\w.:-]*\]|\([a-z_.]*\))*+(?:![rsa])?(?::\W{0,3}\d{0,3}\w?)?[})[]$"
+    # A text kept elsewhere, in Home Assistant's `strings.json`, and one in a script that's written without spaces
+    # (Thai, Khmer, Chinese, Japanese) or often is (Korean): it can have a digit in it, but no run that could be a key.
+    r"|^\[%key:[\w:]+%\]$|^(?!.*[!-~]{6}).*[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uff60]"
     # The pattern that a token has to match, and what's said when it doesn't.
     r"|^\^?\[[^\]]+\](?:[+*]|\{[\d,]+\})\$?$|^invalid[_-][a-z_-]+$"
     # The version of a package, whose name can end in `token` (`jsonwebtoken`).
@@ -259,8 +260,8 @@ _SHELL_VARIABLE = re.compile(r"(?<![\\$])\$(?:[A-Za-z_]\w*|\d)")
 _PHP_VARIABLE = re.compile(r"(?<![\\$])(?:\{\$[^{}]*\}|\$[A-Za-z_]\w*)")
 _FILLED_IN = {
     **dict.fromkeys((".sh", ".bash", ".zsh", ".ksh"), _SHELL_VARIABLE),
-    **dict.fromkeys((".php", ".kt", ".kts"), _PHP_VARIABLE),
-    **dict.fromkeys((".rb", ".rake", ".gemspec", "Rakefile", "Gemfile"), re.compile(r"(?<!\\)#\{(?:[^{}]|\{[^{}]*\})*\}")),
+    **dict.fromkeys((".php", ".kt", ".kts", ".dart", ".groovy", ".gradle", ".ps1", ".psm1", ".pl", ".pm", ".jl"), _PHP_VARIABLE),
+    **dict.fromkeys((".rb", ".rake", ".gemspec", "Rakefile", "Gemfile", ".ex", ".exs", ".cr", ".coffee"), re.compile(r"(?<!\\)#\{(?:[^{}]|\{[^{}]*\})*\}")),
     ".swift": re.compile(r"\\\((?:[^()]|\([^()]*\))*\)"),
 }
 _WORDY = re.compile(r"[^\W\d_]+(?:[_.-][^\W\d_]+)*")  # a field name like "access_token", not a secret
@@ -270,8 +271,11 @@ _TEMPLATE_FILE = re.compile(r"\.(?:example|sample|template|tmpl|dist)(?:\.|$)")
 
 # Tests that `is_test_path` doesn't know: Rust's and Django's `tests.rs` and `tests.py`, a folder of end-to-end tests, and in
 # Rust, whose tests live among the code, a stand-in for a server (`fake_camera.rs`). Elsewhere `fake_news.py` can be the
-# product, and a `test.py` is often a script or a command.
-_NEAR_TESTS = re.compile(r"(?i)(?:^|/)(?:e2e/|(?:\w+_)?tests\.py$|(?:(?:\w+_)?tests?|(?:fake|mock)_\w+|\w+_(?:fake|mock))\.rs$)")
+# product, and a `test.py` is often a script or a command. The rest are a .NET project (`Shop.UnitTests/`), Android's folder
+# (`src/androidTest/`), and a class named as one (`LoginTests.cs`).
+_NEAR_TESTS = re.compile(
+    r"(?i)(?:^|/)(?:e2e/|(?:\w+_)?tests\.py$|(?:(?:\w+_)?tests?|(?:fake|mock)_\w+|\w+_(?:fake|mock))\.rs$"
+    r"|[\w.-]+\.(?:unit|integration|functional)?tests?/|src/(?-i:[a-z]+Test)/|(?-i:\w*[a-z\d]Tests?)\.(?:cs|java|kt|php|scala|swift)$)")
 _CFG_TEST = re.compile(r"#\[(?:cfg\((?:test\)\]|all\((?:[^()]*,\s*)?test\b)|(?:\w+::)*test\b)")
 _TESTS_MOD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+tests?\s*\{")
 
@@ -371,7 +375,10 @@ def _names_itself(name: str, value: str) -> bool:
     (`"web.search.brave_api_key"` for `BRAVE_API_KEY`): in code it's what the key is looked up by. In a file of settings it
     can be the token itself. So can a password, or a secret that signs things, anywhere, and then anyone can guess it. But for
     `clientSecret`, `"GOOGLE_ADS_CLIENT_SECRET"` is the environment variable that has it, and for `resetPassword`,
-    `"auth/reset-password/:token"` is a page's address."""
+    `"auth/reset-password/:token"` is a page's address. A path of three words or more that ends in one of these names is a
+    setting's or a text's (`"jakarta.persistence.jdbc.password"`)."""
+    if re.fullmatch(r"(?i)(?:[a-z_-]+\d?\.){2,}[a-z_-]*(?:key|token|passw(?:or)?d|secret)", value):
+        return True
     variable = not name.isupper() and re.fullmatch(r"_*(?!(?:MY|SUPER|THE|THIS)_)[A-Z]+(?:_[A-Z]+){2,}", value)
     address = re.fullmatch(r"(?:(?:v\d|:?[a-z]+(?:[_-][a-z]+)*)(?:/|$)){2,}", value)
     name, words = (re.sub(r"[_.]", "", text).lower() for text in (name, value))
@@ -383,9 +390,15 @@ def _names_itself(name: str, value: str) -> bool:
 
 
 def _real_value(value: str) -> bool:
+    value = re.sub(r"\\u(?!00[0-7])([\da-fA-F]{4})", lambda escape: chr(int(escape[1], 16)), value)  # another script, in JSON
     if _PLACEHOLDER.search(value) or _ENV_LOOKUP.search(value) or len(set(value)) < 5:
         return False
-    if _WORDY.fullmatch(value.strip("_")) and len(value.strip("_")) < 20:
+    words = value.strip("_").removesuffix(":")  # a form's label ends with one
+    if _WORDY.fullmatch(words) and len(words) < 20:
+        return False
+    if re.fullmatch(r"(?:[a-z]+(?:[_-][a-z]+)*/)+[a-z]+(?:[_-][a-z]+)*\.(?:[a-z]{2,4}|p12)", value):  # the path of a file
+        return False
+    if re.search(r"\\[wWdDsS](?![a-zA-Z\d])|\[[^][]*\\[wWdDsS]|\(\?[=!:<]|\[(?:\^[^][]+|\w-\w[^][]*)\][*+]", value):  # a pattern, that a token or a password has to match
         return False
     if re.search(r"[^\W_]", value) and not re.search(r"[a-zA-Z0-9]", value):  # a translation, in another script
         return False
@@ -416,7 +429,8 @@ def _mixed(value: str) -> bool:
 def _fixed(value: str, quote: str, path: str) -> bool:
     """Whether a value's own text can be a secret, without the variables filled in. Next to one it takes 10
     characters: the prefixes that request signing puts before a key (`AWS4`, `JDCLOUD2`) are shorter."""
-    filled_in = _FILLED_IN.get(extension(path) or basename(path)) if quote == '"' else None
+    ext = extension(path)
+    filled_in = _FILLED_IN.get(ext or basename(path)) if quote == '"' or ext == ".dart" else None
     parts = filled_in.split(value) if filled_in else [value]
     return len(parts) == 1 or any(len(text) >= 10 and _real_value(text) for text in (part.strip(":/_.-") for part in parts))
 
@@ -434,14 +448,18 @@ def _secret_word(name: str) -> str:
 _PY_EVAL = re.compile(
     r"""(?:(?<![\w.$])(?<!\bdef )|\b(?:__)?builtins(?:__)?(?:\.|\[["']))(?P<fn>eval|exec)(?:["']\])?\s*\("""
 )
+# After a function's name and `(`: not a method or a type's member of that name, as `eval(script) {` or `eval(script: string): any`.
+_JS_CALLED = r"""(?!\s*[\w$]+\??\s*:|[^()"'`/]*\)\s*\{)"""
 # The global object's `eval` is the same function, and so is the one that `(0, eval)(code)` calls. `self` is often a
 # class's own name for `this`, so `self.eval()` can be any method.
 _JS_GLOBAL = r"(?<![\w.$])(?:window|globalThis|global)\s*\??\.\s*"
 _JS_EVAL = re.compile(
     rf"""(?:{_JS_GLOBAL}|(?<![\w.$])(?:window|globalThis|global|self)\s*(?:\?\.\s*)?\[\s*["'`]|(?<![\w.$])(?<!\bfunction ))"""
-    r"""(?P<fn>eval)(?:["'`]\s*\])?\s*(?:\)\s*)?(?:\?\.\s*)?\("""
+    rf"""(?P<fn>eval)(?:["'`]\s*\])?\s*(?:\)\s*)?(?:\?\.\s*)?\({_JS_CALLED}"""
     # Without `new` or the global object it can also be a method of that name, as in a Babel plugin, or "Function(s)" in prose.
     rf"""|(?:\bnew\s+(?:{_JS_GLOBAL})?|{_JS_GLOBAL}|(?<![\w.$])(?<!\bfunction )(?!Function(?:\s|\(s\)|\([^()]*\)(?:\s*\{{|:))))(?P<ctor>Function)\s*\("""
+    # AWS CDK and SST have a class of that name: `new Function(this, "Resize", { handler: ... })`.
+    r"""(?!\s*(?:this\s*,|\w+\s*,\s*["'`][^"'`]*["'`]\s*,\s*\{))"""
 )
 # A call whose first argument is a fixed string: nothing from outside gets in.
 _LITERAL_ARG = re.compile(r"""\(\s*[rRbBuU]?(?P<q>["'`])[^"'`{}%\\]*(?P=q)\s*[,)]""")
@@ -487,7 +505,7 @@ _JS_CP_EXEC = re.compile(
     r"""(?:\b(?:child_process|childProcess|cp)|\brequire\s*\(\s*["'`](?:node:)?child_process["'`]\s*\))\s*"""
     r"""(?:\??\.\s*exec(?:Sync)?|(?:\?\.\s*)?\[\s*["'`]exec(?:Sync)?["'`]\s*\])\s*\("""
 )
-_JS_BARE_EXEC = re.compile(r"(?<![\w.$])exec(?:Sync)?\s*\(")
+_JS_BARE_EXEC = re.compile(rf"(?<![\w.$])exec(?:Sync)?\s*\({_JS_CALLED}")
 # An import of `exec`, over several lines too. In a file with no `child_process`, it's from another module.
 _JS_OTHER_EXEC = re.compile(r"""\bexec(?:Sync)?\b(?!\s*(?:as\b|:))[^;"'`()]{0,200}\b(?:from|(?:require|import)\s*\()\s*["'`]""")
 # Without the option the call still matches, up to the end of the line and with no group `on`, so a line of
@@ -778,6 +796,9 @@ _SQL = re.compile(r"(?i)^(?>.*?\bselect\s).+?\sfrom\b|\b(?:insert\s+into|update\
 _SQL_UPPER = re.compile(r"^(?>.*?\bSELECT\s).+?\sFROM\b|\b(?:INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM)\b")
 _SQL_SIGNS = re.compile(r"(?i)\bwhere\b|\bvalues\b|\*|=")  # tells lowercase SQL from prose
 _F_PREFIX = re.compile(r"(?<![\w])(?:[rRbB]?[fF]|[fF][rRbB]|\$@?|@\$)$")
+# The calls of Entity Framework Core that take the values out of a `$"..."` and send them as parameters. In another
+# class than its `Database`, `ExecuteSql` can take a plain string.
+_FORMATTABLE = re.compile(r"\b(?:FromSql(?:Interpolated)?|ExecuteSqlInterpolated(?:Async)?|Database\s*\.\s*ExecuteSql(?:Async)?)\s*\(\s*[$@]+$")
 _AFTER = re.compile(r"""^\s*(?:%\s*[\w(\[]|\.\s*format\s*\(|\+\s*[^\s"'`])""")
 _BEFORE = re.compile(r"""[\w)\]]\s*\+\s*$""")
 # Constants and strings joined to SQL in Java or Kotlin that's given to a call, with nothing to fill in or join after it. A name in
@@ -789,11 +810,18 @@ _JOINS = re.compile(r"(?:append|concat|join|Builder|Buffer)\(")
 _FORMAT_CALL = re.compile(r"(?:Sprintf|String\.format|string\.Format|format)\s*\(\s*$")
 # A tag that sends a template's values as bind parameters, not as text: sql`...${id}` (postgres.js,
 # @vercel/postgres, slonik, drizzle), SQL`...` (sql-template-strings) and Prisma's $queryRaw`...`,
-# with or without TypeScript type arguments ($queryRaw<User[]>`...`, one level of nesting). Only these:
+# with or without TypeScript type arguments ($queryRaw<User[]>`...`, one level of nesting). So do slonik's
+# sql.type(row)`...`, sql.fragment`...` and sql.unsafe`...`, and mssql's sql.query`...`. Only these:
 # dedent`...` and String.raw`...` build a plain string, and $queryRawUnsafe(`...`) and sql.unsafe(`...`)
 # are calls, so `${` in them still counts. The type arguments end at a `<` or `>` they can't pair, so
 # a line of `sql<sql<...` doesn't send each try to the end of the line.
-_SQL_TAG = re.compile(r"(?<![\w$])(?:sql|SQL|\$queryRaw|\$executeRaw)(?:\s*<(?:[^`<>]|<[^`<>]*>)*>)?\s*$")
+_SQL_TAG = re.compile(
+    r"(?<![\w$])(?:sql(?:\.(?:fragment|unsafe|query|type(?:Alias)?\((?:[^()`]|\((?:[^()`]|\([^()`]*+\))*+\))*+\)))?|SQL|\$queryRaw|\$executeRaw)"
+    r"(?:\s*<(?:[^`<>]|<[^`<>]*>)*>)?\s*$")
+# The same in Scala: sql"...${id}" (doobie, Slick, ScalikeJDBC), SQL"..." (Anorm), Slick's sqlu"..." and doobie's fr"...".
+# Slick's #${table}, doobie's Fragment.const(table) and ScalikeJDBC's SQLSyntax.createUnsafely(table) put in text.
+_SCALA_SQL_TAG = re.compile(r"(?<![\w$])(?:sqlu?|SQL|fr0?)$")
+_SCALA_SQL_RAW = re.compile(r"#\$|\bconst0?\s*\(|\bcreateUnsafely\s*\(")
 # A raw-text helper inside a tagged template's ${...}: Prisma.raw(x), sql.raw(x) (drizzle) and
 # sql.unsafe(x) (postgres.js) put x into the query as text, not as a bind parameter, so a template
 # that calls one is built from strings even behind a SQL tag.
@@ -823,10 +851,11 @@ def _sql(path: str, number: int, text: str, ext: str, own_tag: bool = False) -> 
         if ext in (".java", ".kt") and not _JOINS.search(before):
             after = _CONSTANTS.sub("", after)
         interpolated = (
-            (_F_PREFIX.search(before) and "{" in body)
+            (ext != ".scala" and _F_PREFIX.search(before) and "{" in body and not (ext == ".cs" and _FORMATTABLE.search(before)))
             or (
                 quote in ('"', "`", '"""') and "${" in body
                 and not (quote == "`" and not own_tag and _SQL_TAG.search(before) and not _calls_raw(text[start:end]))
+                and not (ext == ".scala" and _SCALA_SQL_TAG.search(before) and not _SCALA_SQL_RAW.search(text[start:end]))
             )
             or (ext == ".rb" and quote == '"' and "#{" in body)
             or (ext == ".php" and quote == '"' and re.search(r"\$[A-Za-z_]", text[start:end]))

@@ -691,8 +691,17 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # what's ignored is read once more. Its finding is still listed here: the next redraw, as a rule its own, takes it out.
     try:
         latest, fresh = publish.current_state(gh.issue_comments(number), ctx.bot)
+        newer = fresh.reviewed not in (state.reviewed, head) and gh.pull(number)["head"]["sha"] != head
     except GitHubError as exc:
         ctx.log(f"couldn't read the summary again: {exc}")
+        newer = False
+    if newer:  # its review has written the summary by now, and the next one closes what was posted here and doesn't hold there
+        try:
+            if posted:
+                publish.drop_doubles(gh, gh.review_threads(number), ctx.bot)
+        except GitHubError as exc:
+            ctx.log(f"couldn't look for comments posted twice: {exc}")
+        return Outcome(number, "superseded", findings, sorted_pr, result, note="a newer commit arrived", head=head)
     existing = latest or existing
     # A review wrote it while this went through the comments. Not when starting over left the state as it was: a damaged one can look new to itself.
     if result is None and state != again and _meanwhile(fresh, state, moved)[1]:
@@ -770,6 +779,10 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
             latest, fresh = publish.current_state(comments, ctx.bot)
             if latest is not None and _meanwhile(fresh, publish.State.decode(body), {})[1]:
                 review_pull(replace(given, early=None), number, retry=retry, at=head, edited=edited, again=state)
+        # Another run may have set its label before this one set its own. The one that counts is the last summary's.
+        if (written and policy.triage.enabled and not facts.draft and fresh.triage.get("key") != new_state.triage.get("key")
+                and (key := publish.current_state(gh.issue_comments(number), ctx.bot)[1].triage.get("key"))):
+            publish.apply_label(gh, number, policy, key, label_names(gh.pull(number)))
         publish.retire_summaries(gh, comments, ctx.bot)
         if posted:
             publish.drop_doubles(gh, gh.review_threads(number), ctx.bot)

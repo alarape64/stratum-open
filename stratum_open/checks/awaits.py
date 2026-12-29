@@ -56,6 +56,7 @@ _AWAITED_LOOP = re.compile(r"^[ \t]*async\s+for\s.*\sin[\s(]+await\s+([A-Za-z_][
 _ASYNC_DEF = re.compile(r"^\s*async\s+def\s")
 _DEF = re.compile(r"\s*(async\s+)?def\s+(\w+)")
 _ASKS = re.compile(r"is_?(?:coroutine_?function|async_?(?:function|callable))$")  # `iscoroutinefunction`, `is_async_callable`
+_ASYNC_FLAG = re.compile(r"(?:^|_)(?:(?P<waits>async|coro|coroutine|awaitable)|sync)$")  # `self._is_async`, `run_sync`
 _STARTS = ("create_task", "ensure_future", "async_create_task")  # the last is Home Assistant's
 # Those that are surely no coroutines themselves, as a to-do app's `repo.create_task(title)` can be.
 _STARTED = rf"(?:\basyncio|loop(?:\(\))?|\btg|\bhass)\.(?:{'|'.join(_STARTS)})"
@@ -201,23 +202,29 @@ def _from_tree(tree: ast.Module, added: set[int], removed: list[tuple[int, str]]
     """`self.x.y` means something different in each class (one class's
     `self._file` can be a sync file, another's an async one), so those names
     count as awaited only within their class, and a removed one only in the
-    class its hunk is in; other names, file-wide."""
+    class its hunk is in. A function's parameter or variable `f` is its own too,
+    so `f()` counts only within it; other names, file-wide."""
     module_wide = {n for n in _awaits(tree) if not _own(n)} | {n for _, n in removed if not _own(n)}
     hits = []
-    scopes: list[tuple[ast.AST, set[str]]] = [(tree, set())]
+    scopes: list[tuple[ast.AST, set[str], set[str]]] = [(tree, set(), set())]
     while scopes:
-        scope, own = scopes.pop()
+        scope, own, plain = scopes.pop()
         for node in ast.iter_child_nodes(scope):
+            inside = plain  # the parameters and variables here that aren't awaited where they can be
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                mine = {n.arg if isinstance(n, ast.arg) else n.id for n in _own_body(node)
+                        if isinstance(n, ast.arg) or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+                inside = plain - mine | mine - _awaits(node) - {name for _, name in removed}
             if isinstance(node, ast.ClassDef):
                 span = range(node.lineno, (node.end_lineno or node.lineno) + 1)
                 mine = {n for n in _awaits(node) if _own(n)} | {n for at, n in removed if _own(n) and at in span}
-                scopes.append((node, mine))
+                scopes.append((node, mine, inside))
             elif isinstance(node, ast.AsyncFunctionDef):
-                hits.extend(_in_async(node, added, module_wide | own, loops))
-                scopes.append((node, own))
+                hits.extend(_in_async(node, added, (module_wide | own) - inside, loops))
+                scopes.append((node, own, inside))
             elif isinstance(node, (ast.FunctionDef, ast.If, ast.Try, ast.TryStar, ast.ExceptHandler, ast.With, ast.AsyncWith,
                                    ast.For, ast.AsyncFor, ast.While, ast.Match, ast.match_case)):
-                scopes.append((node, own))
+                scopes.append((node, own, inside))
     return hits
 
 
@@ -235,13 +242,30 @@ def _run_by(node: ast.AST) -> list[ast.expr]:
 
 
 def _plain_when(test: ast.expr, holds: bool) -> set[str]:
-    """The names a condition says aren't coroutine functions, when it holds or when it doesn't."""
+    """The names a condition says aren't coroutine functions, when it holds or when it doesn't. `*` is for any that it can be
+    about: all of them for a flag such as `is_async`, and `client.*` for `isinstance(client, AsyncClient)`."""
     while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         test, holds = test.operand, not holds
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) == holds:
         return {name for value in test.values for name in _plain_when(value, holds)}
-    asks = isinstance(test, ast.Call) and test.args and not holds and _ASKS.search(_name(test.func) or "")
-    return {_name(test.args[0]) or ""} if asks else set()
+    if flag := _ASYNC_FLAG.search((_name(test) or "").rpartition(".")[2].strip("_")):
+        return {"*"} if bool(flag["waits"]) != holds else set()
+    if holds or not isinstance(test, ast.Call) or not test.args:
+        return set()
+    asked, asks = _name(test.args[0]) or "", _name(test.func) or ""
+    if asks == "isinstance" and (_name(test.args[-1]) or "").rpartition(".")[2].startswith("Async"):
+        return {f"{asked}.*"}
+    return {asked} if _ASKS.search(asks) else set()
+
+
+def _plain_beside(test: ast.expr, holds: bool, other: list[ast.AST]) -> set[str]:
+    """`_plain_when`, with the names that are awaited on the condition's `other` side for a `*`. Not when that's an `elif`: a
+    long chain of them would be read again for each."""
+    names = _plain_when(test, holds)
+    starts = tuple(name[:-1] for name in names if name.endswith("*"))
+    if starts and not (len(other) == 1 and isinstance(other[0], (ast.If, ast.IfExp))):
+        names |= {name for node in other for name in _awaits(node) if name.startswith(starts)}
+    return names
 
 
 def _plain_calls(nodes: list[ast.AST], calls: list[ast.Call]) -> set[ast.AST]:
@@ -249,11 +273,13 @@ def _plain_calls(nodes: list[ast.AST], calls: list[ast.Call]) -> set[ast.AST]:
     sides: list[tuple[set[str], list[ast.AST]]] = []
     for node in nodes:
         if isinstance(node, (ast.If, ast.IfExp)):
-            sides += [(_plain_when(node.test, holds), side if isinstance(side, list) else [side]) for holds, side in ((True, node.body), (False, node.orelse))]
+            body, orelse = (side if isinstance(side, list) else [side] for side in (node.body, node.orelse))
+            sides += [(_plain_beside(node.test, True, orelse), body), (_plain_beside(node.test, False, body), orelse)]
         for block in (getattr(node, "body", None), getattr(node, "orelse", None), getattr(node, "finalbody", None)):
             if isinstance(block, list):
-                sides += [(_plain_when(first.test, False), [then]) for first, then in pairwise(block)
-                          if isinstance(first, ast.If) and isinstance(first.body[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))]
+                sides += [side for first, then in pairwise(block)
+                          if isinstance(first, ast.If) and isinstance(first.body[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
+                          for side in ((_plain_beside(first.test, False, first.body), [then]), (_plain_beside(first.test, True, [then]), first.body))]
     called: dict[str | None, list[ast.AST]] = {}
     stored: dict[str | None, list[ast.AST]] = {}
     for node in sorted(calls, key=_at):
@@ -352,6 +378,8 @@ def _in_async(func: ast.AsyncFunctionDef, added: set[int], awaited: set[str], lo
             continue  # `async for item in f():` steps through an async generator, which can't be awaited
         if isinstance(parent, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.comprehension, ast.ListComp, ast.GeneratorExp)):
             continue  # collected, most likely for gather()
+        if name.rpartition(".")[2][:1].isupper() and not isinstance(parent, ast.Expr):
+            continue  # a class: its object can be of use without an await, as Scrapy's `Request` is
         hits.append(call)
     plain = _plain_calls(nodes, hits) if hits else set()
     return [call for call in hits if call not in plain]
