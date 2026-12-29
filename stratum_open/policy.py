@@ -55,7 +55,7 @@ class Review:
     mode: str = "general"  # general | security | performance | maintainability: what the per-file passes put first
     file_reviews: int = 0  # files the model reviews one at a time before the chunked review (large: 15)
     lens_files: int = 0  # of those, how many get a focused pass per lens of the mode (large: 5)
-    walkthrough: bool = False  # one more call for a summary, priorities and a walkthrough (large: on)
+    walkthrough: bool = False  # one more call for a summary, priorities and a walkthrough (large: on); none without ai_summary
     parallel_calls: int = 1  # model calls at once in the per-file passes (large: 4)
     max_inline_comments: int = 12
     min_severity: str = "medium"  # the model's findings below this aren't shown; the checks' always are
@@ -82,6 +82,7 @@ class Review:
     learn_lookback: int = 100  # how many of the repo's latest comments of each kind that reads (one API call per 100)
     early_checks: bool = False  # the Action posts the checks' findings before starting the model, then completes that comment
     provider: str = ""  # with `hosted`, one of PROVIDERS, in place of its endpoint
+    ai_summary: bool = True  # false: what the model says of the PR as a whole is neither shown nor counted by triage; its findings are
 
 
 @dataclass(frozen=True)

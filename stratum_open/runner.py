@@ -37,7 +37,7 @@ from stratum_open.sarif import TOOL as SARIF_TOOL
 from stratum_open.storage import NullStorage, Storage
 from stratum_open.track_record import AuthorRecord, author_identity, build_records, describe_subprocess_error
 from stratum_open.triage import PRFacts, Triage, changed_lines, triage
-from stratum_open.util import count, in_code, redact
+from stratum_open.util import AI_MARK, count, in_code, redact
 
 MAX_BANDIT_FILES = 20
 MAX_CONTEXT_FILES = 20
@@ -405,7 +405,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     unplaced = result.unplaced if result else {}
     if ctx.model is not None or not retry:
         unplaced = {**{text: p for text, p in state.unplaced.items() if p in unread and p not in unplaced.values()}, **unplaced}
-    problems += lost_replies(0, 0, 0, unplaced)
+    problems += lost_replies(0, 0, 0, [f"{text} ({AI_MARK})" for text in unplaced])
     # A file past the size limit isn't sent again until it changes, so the summary goes on naming it.
     rest = {p for p, f in by_path.items() if p not in read and p not in left and sendable(f, policy.ignored)}
     omitted = [p for p in dict.fromkeys(state.omitted + (packed.omitted if packed else [])) if p in rest]
@@ -510,22 +510,24 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     if partial and state.lost:
         problems.append("An earlier review found more than this comment has room to keep, so some of what the model found is missing here."
                         + ("" if ctx.model is None or getattr(gh, "platform", "") == "GitLab" else " Comment `/stratum review` to have it look again."))
-    model_summary = large.summary if large and large.synthesized else result.summary if result and result.ran else ""
+    model_summary = large.summary if large and large.synthesized and "summary" not in large.fallbacks else result.summary if result and result.ran else ""
     model_summary = (kept.model_summary or model_summary) if partial else (model_summary or kept.model_summary)
     matches, mismatch = (result.matches_description, result.mismatch) if result else ("", "")
     if not _worse(matches, kept.matches_description if partial else ""):
         matches, mismatch = kept.matches_description, kept.mismatch
     if stale and matches == "yes":
         matches = ""
-    elif stale and matches:
+    elif stale and matches and policy.review.ai_summary:
         problems.append("The title or description was edited after the model read it, or the diff it's sent has changed, so what it says of the "
                         "description may be out of date. "
                         f"Push a commit{publish.RETRY_COMMAND} to " + ("have it look again." if ctx.model is not None and sent else "drop that, as no model is asked about this PR any more."))
+    # With `review.ai_summary` off, it's kept for the next review, which may have that on, but neither counted nor shown.
+    verdict = {"matches_description": matches, "mismatch": mismatch} if policy.review.ai_summary else {}
     sorted_pr = triage(
-        facts, findings, policy, matches_description=matches, mismatch=mismatch,
+        facts, findings, policy, **verdict,
         record=record, agent=agent,
-        # Not when no file can be sent to the model: no verdict is coming, then.
-        description_unknown=ctx.model is not None and not matches and bool(sent),
+        # Not when no file can be sent to the model, or its verdict doesn't count: none is coming, then.
+        description_unknown=ctx.model is not None and policy.review.ai_summary and not matches and bool(sent),
     )
 
     coverage = _large_coverage(large) + _coverage(result, incremental, changed - retried if changed is not None else None, state.head, files,
@@ -545,16 +547,19 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                             "rejected with 👎 or `/stratum ignore` is left out (review.learn_from_history).")
         if hidden:
             coverage.append("Left out for that: " + "; ".join(
-                f"{f.title} ({in_code(f.path)}" + (f" line {f.line_start}" if f.line_start else "") + ")" if f.path else f.title for f in hidden[:10])
+                f"{f.title}{f.mark} ({in_code(f.path)}" + (f" line {f.line_start}" if f.line_start else "") + ")" if f.path else f"{f.title}{f.mark}" for f in hidden[:10])
                 + (f"; and {len(hidden) - 10} more." if len(hidden) > 10 else "."))
         if learned.problem:
             coverage.append(learned.problem)
+    shown: dict[str, Any] = {}
+    if policy.review.ai_summary:
+        shown = {"model_summary": model_summary, **publish.shown_walkthrough(existing["body"])} if edited else _walkthrough(large, findings, model_summary)
     summary = publish.Summary(
         findings=findings, inline=set(), policy=policy, model_name=ctx.model.name if ctx.model else None, hosted_by=getattr(ctx.model, "hosted_by", ""),
-        model_summary=model_summary, matches_description=matches, mismatch=mismatch,
+        **verdict, **shown,
         triage=sorted_pr, notes=notes, coverage=coverage, problems=problems,
         muted=sorted(set(muted) | set(learned.rules)) if learned else muted,
-        **(publish.shown_walkthrough(existing["body"]) if edited else _walkthrough(large, findings)), hidden=_hidden_line(hidden, learned, number),
+        hidden=_hidden_line(hidden, learned, number),
         label_held=held or ("this PR is a draft, so the label stays as it was" if facts.draft else ""),
         agent=agent.line() if agent is not None else "", model_off=ctx.model is None and endpoint_off(ctx.policy.review.endpoint),
         same_issue=same_issue,
@@ -1296,15 +1301,18 @@ def _left_out_line(name: str, tool: Any, left_out: list[str], contents: dict[str
     return f"Not read by {name}: " + "; ".join(parts)
 
 
-def _walkthrough(large: LargeReview | None, findings: list[Finding]) -> dict[str, Any]:
+def _walkthrough(large: LargeReview | None, findings: list[Finding], model_summary: str) -> dict[str, Any]:
     """The walkthrough's priorities and text for the summary. When its call
     failed, the fallbacks worked out from the findings still help, except as
     filler: no priorities without findings, no walkthrough without a file
     reviewed one at a time. (The summary sentence keeps the chunked review's,
-    which beats the fallback's generic one.)"""
+    which beats the fallback's generic one: that's for when an answer of the
+    walkthrough's call has none, and nor had the review's.)"""
     if large is None:
-        return {"priorities": [], "walkthrough": ""}
+        return {"model_summary": model_summary}
     return {
+        "model_summary": model_summary or (large.summary if large.synthesized else ""),
+        "fallbacks": large.fallbacks - ({"summary"} if model_summary else set()),
         "priorities": large.top_priorities if large.synthesized or findings else [],
         "walkthrough": large.walkthrough if large.synthesized or large.reviewed else "",
     }
@@ -1353,7 +1361,7 @@ def _files(n: int) -> str:
     return count(n, "file")
 
 
-def lost_replies(failed: int, calls: int, in_part: int, unplaced: dict[str, str] | None = None, covered: bool = False) -> list[str]:
+def lost_replies(failed: int, calls: int, in_part: int, unplaced: Collection[str] = (), covered: bool = False) -> list[str]:
     """The lines for the model calls that failed (`covered`: only per-file
     ones, on files the chunked review read), the replies read in part and the
     findings that fit several files."""

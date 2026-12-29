@@ -21,7 +21,8 @@ and whether there was room for all of them, and for all of the model's), of
 what the model said about the PR as a whole
 (its summary, whether the change matches its description, and if not, why, with
 a hash of the title, description and diff it said it about, or was asked about
-since without a verdict),
+since without a verdict; also with `review.ai_summary: false`, which only stops
+showing and counting it),
 of what a maintainer ignored, of the paths of the files past the review's size
 limit and of those the model read only in part, as too big for one call (as many
 as fit, and how many more there are), which the summary goes on naming, and of
@@ -39,7 +40,8 @@ again on the same commit.
 With `review.early_checks`, while the model runs it also holds the commit, the
 check run's ID and the fingerprints of the comments the checks posted first,
 so the full review can complete them; the full review removes it. It's the same text the PR's comments
-already show, plus any finding left out because another covers the same lines,
+already show, plus what `review.ai_summary: false` leaves out, any finding left
+out because another covers the same lines,
 with whether it was shown before that (it's shown again if the other one is
 fixed, ignored or muted first), any that was ignored (so it stays ignored
 when its file moves), and any of the model's that is muted or that your policy
