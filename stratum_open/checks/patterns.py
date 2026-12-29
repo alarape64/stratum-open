@@ -5,7 +5,9 @@ Each rule matches only shapes it's sure of, so a finding is worth reading but
 a quiet run proves little. Lines are judged one at a time: a call or a SQL
 string split over several lines is mostly missed. When the whole of a
 Python file is at hand, its parser marks the lines inside multi-line strings,
-so a docstring's prose isn't read as code. Test files are skipped for
+so a docstring's prose isn't read as code. SQL in it that's put together only
+from the file's own constants, numbers and quoted values isn't reported, nor in
+a whole PHP file SQL that takes in only fixed text, numbers and rows of `?`. Test files are skipped for
 everything but token-shaped secrets, which leak just the same from a test.
 A file moved to where more of the rules apply (out of `tests/`, or to another
 language) is checked in full.
@@ -20,7 +22,10 @@ import itertools
 import re
 import warnings
 
+from stratum_open.areas import _WORD
+from stratum_open.checks import sql_values_php
 from stratum_open.checks.common import basename, checked_lines, extension, is_comment, is_test_path, view
+from stratum_open.checks.sql_values import Values
 from stratum_open.diff import FileDiff
 from stratum_open.findings import Finding
 
@@ -49,7 +54,9 @@ def scope(path: str) -> frozenset[str]:
     if not _TEMPLATE_FILE.search(basename(path).lower()):
         rules.add("secret/token")
         if not test:
-            rules.add("secret/assigned")
+            rules.add("secret/generated")
+            if not _NEAR_TESTS.search(path):
+                rules.add("secret/assigned")
             if _ENV_FILE.match(path):
                 rules.add("secret/unquoted")
     if not test:
@@ -83,10 +90,16 @@ def check(files: list[FileDiff], contents: dict[str, str] | None = None, *, go_s
         # Inside a docstring the secret scan still reads every word, but the other rules see only
         # the code after the string closes: a docstring that warns against `eval(` runs nothing.
         whole = (contents or {}).get(file.path) is not None or file.status == "added"
-        starts = _code_starts(lines, whole) if ext in PYTHON else {}
+        tree = _tree(lines, whole) if ext in PYTHON else None
+        starts = _code_starts(lines, tree) if tree else {}
         code_lines = {n: line[starts.get(n, 0):] for n, line in lines.items()} if starts else lines
+        values: Values | sql_values_php.Values | None | bool = False  # not read yet: only a line with a SQL finding needs it
+        near_tests = _NEAR_TESTS.search(file.path) is not None
+        rust_tests = _rust_tests(file, lines, whole) if ext == ".rs" and not test and not near_tests else set()
         for number, text in added:
-            findings.extend(_secrets(file.path, number, text, lines, test))
+            shown = text
+            in_tests = near_tests or number in rust_tests and lines.get(number) == text
+            findings.extend(_secrets(file.path, number, text, lines, test, in_tests))
             # The file's text can be a push behind the diff: trim only a line the two agree on.
             if number in starts and lines.get(number) == text:
                 text = text[starts[number]:]
@@ -101,11 +114,23 @@ def check(files: list[FileDiff], contents: dict[str, str] | None = None, *, go_s
                     if (failed is not None and ext in JAVASCRIPT and not (whole or other_exec or shell)
                             and _shell(file.path, number, text, ext, code_lines, True)):
                         failed.add(file.path)
-                if ext in SQL_HOSTS:
-                    findings.extend(_sql(file.path, number, text, ext, own_sql_tag))
+                if ext in SQL_HOSTS and (sql := _sql(file.path, number, text, ext, own_sql_tag)):
+                    if values is False:
+                        values = _query_values(lines, whole, ext, tree)
+                    if not (values and lines.get(number) == shown and _all_fixed(values, number, text, len(shown) - len(text))):
+                        findings.extend(sql)
             if ext not in DOCS and not test:
                 findings.extend(_cors(file.path, number, text))
     return findings
+
+
+def worth_reading(file: FileDiff) -> bool:
+    """Whether a changed Python or PHP file adds SQL put together from strings,
+    so its full text is worth fetching: only that says where the values come
+    from. A new file's diff has all of it already."""
+    ext = extension(file.path)
+    return (ext in PYTHON | {".php"} and file.status != "added" and not is_test_path(file.path)
+            and any(len(text) <= MAX_LINE and not is_comment(text) and _sql(file.path, number, text, ext) for number, text in file.added()))
 
 
 def _finding(path: str, number: int, rule: str, title: str, detail: str, suggestion: str,
@@ -227,16 +252,49 @@ _ENV_LOOKUP = re.compile(r"environ|getenv|process\.env|\bENV\[|\bsecrets\.|\benv
 _TEMPLATE_FILE = re.compile(r"\.(?:example|sample|template|tmpl|dist)(?:\.|$)")
 
 
-def _secrets(path: str, number: int, text: str, lines: dict[int, str], test: bool) -> list[Finding]:
+# Tests that `is_test_path` doesn't know: Rust's and Django's `tests.rs` and `tests.py`, a folder of end-to-end tests, and in
+# Rust, whose tests live among the code, a stand-in for a server (`fake_camera.rs`). Elsewhere `fake_news.py` can be the
+# product, and a `test.py` is often a script or a command.
+_NEAR_TESTS = re.compile(r"(?i)(?:^|/)(?:e2e/|(?:\w+_)?tests\.py$|(?:(?:\w+_)?tests?|(?:fake|mock)_\w+|\w+_(?:fake|mock))\.rs$)")
+_CFG_TEST = re.compile(r"#\[cfg\((?:test\)\]|all\((?:[^()]*,\s*)?test\b)")
+_TESTS_MOD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+tests?\s*\{")
+
+
+def _rust_tests(file: FileDiff, lines: dict[int, str], whole: bool) -> set[int]:
+    """The lines of a Rust file that are only built for its tests: the indented ones below `mod tests {`, where most of its
+    tests are, or below what `#[cfg(test)]` marks. Without the whole file, git's hunk header names the item that a hunk
+    starts in. That item can have ended above the hunk, so there too the next line that isn't indented ends it."""
+    removed = {line.strip() for line in file.removed()}  # the header is from the old file
+    parts = [lines.items()] if whole else [
+        [(0, "" if hunk.header in removed else hunk.header), *((line.new, line.text) for line in hunk.lines if line.new is not None)]
+        for hunk in file.hunks]
+    found: set[int] = set()
+    for part in parts:
+        marked = inside = False
+        for number, text in part:
+            if text[:1].strip():
+                marked = marked or bool(_CFG_TEST.match(text))
+                inside = text.rstrip().endswith("{") and (marked or bool(_TESTS_MOD.match(text)))
+                marked = marked and bool(re.match(r"//|#\[.*\]\s*$", text))
+            elif inside:
+                found.add(number)
+    return found
+
+
+def _secrets(path: str, number: int, text: str, lines: dict[int, str], test: bool, near_tests: bool = False) -> list[Finding]:
+    """`near_tests`: this line is in a test that isn't in a test file. A made-up password (`hunter2`) is what belongs there,
+    so the value has to look like a program made it, as a key that leaked does."""
     if _TEMPLATE_FILE.search(basename(path).lower()):
         return []
-    ext, kind = extension(path), _token_kind(text) or _private_key(number, text, lines)
+    ext, kind = extension(path), _token_kind(text, test or near_tests) or _private_key(number, text, lines)
     if kind is None and not test:
         for match in itertools.chain(_ASSIGNED.finditer(text), _UNQUOTED.finditer(text) if _ENV_FILE.match(path) else ()):
             if match.group("q") == "`" and (ext not in _BACKTICKS or len(text) > MAX_LINE or is_comment(text)
                                             or _WORDY.fullmatch(match.group("value")) or not _is_code(text, match.start("q"), ext)):
                 continue
             if not match.group("q") and not _generated(match.group("value")):
+                continue
+            if near_tests and not _mixed(match.group("value")):
                 continue
             if _real_value(match.group("value")) and _fixed(match.group("value"), match.group("q"), path):
                 kind = f"a hard-coded {_secret_word(match.group('name'))}"
@@ -255,16 +313,23 @@ def _secrets(path: str, number: int, text: str, lines: dict[int, str], test: boo
     )]
 
 
-def _token_kind(text: str) -> str | None:
+def _token_kind(text: str, in_test: bool = False) -> str | None:
     for kind, pattern in _TOKENS:
         for match in pattern.finditer(text):
             token = match.group(0)
-            if _PLACEHOLDER.search(token) or len(set(token)) < 8:
+            if _PLACEHOLDER.search(token) or len(set(token)) < 8 or in_test and _counts_up(token):
                 continue
             if token.startswith("sk-") and not (any(c.isdigit() for c in token) and any(c.isupper() for c in token)):
                 continue
             return kind
     return None
+
+
+def _counts_up(token: str) -> bool:
+    """Whether most of a token is letters or digits in order (`ghp_abcdefghi...`). A provider's random ones aren't, so it
+    was typed for the test that it's in."""
+    runs = [len(list(run)) for _, run in itertools.groupby(enumerate(token), lambda at: ord(at[1]) - at[0])]
+    return sum(run for run in runs if run >= 9) * 2 > len(token)
 
 
 def _private_key(number: int, text: str, lines: dict[int, str]) -> str | None:
@@ -297,6 +362,12 @@ def _generated(value: str) -> bool:
                 and not re.search("1234|4321|010203", "".join(digits))):
             return True
     return False
+
+
+def _mixed(value: str) -> bool:
+    """Whether a value of 12 characters or more changes between words, capitals and digits as often as random ones do: every
+    four characters on average, or sooner. The words of a password that a person made up are longer."""
+    return len(value) >= 12 and len(_WORD.findall(value)) * 4 >= len(value)
 
 
 def _fixed(value: str, quote: str, path: str) -> bool:
@@ -566,29 +637,16 @@ MAX_PARSE = 200_000
 _ENCODING = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", re.IGNORECASE)
 
 
-def _code_starts(lines: dict[int, str], whole: bool) -> dict[int, int]:
+def _code_starts(lines: dict[int, str], tree: ast.Module) -> dict[int, int]:
     """For each line of a Python file that starts inside a string opened on a
     line above (most often a docstring), where its code starts: just past the
     string's end, or the end of the line when the string runs on. Other lines
     start at 0 and aren't listed.
 
-    Python's own parser finds the strings, so this needs the whole file
-    (`whole`: its full text, or a new file's diff, which shows every line).
-    With less, or when the file doesn't parse (a syntax error, or syntax newer
-    than the Python running the review), nothing is listed and every line is
-    read as code. A guess from part of the file, or a reading of the quotes
-    that differs from Python's, would hide real calls whenever it was wrong."""
-    if not whole or list(lines) != list(range(1, len(lines) + 1)) or not _utf8(lines):
-        return {}
-    text = "\n".join(lines.values())
-    if len(text) > MAX_PARSE or "\r" in text:  # a lone CR is a line break to Python, not to `view`
-        return {}
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # an invalid escape like "\d" is a SyntaxWarning
-            tree = ast.parse(text)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return {}
+    Python's own parser finds the strings, so this needs the whole file (see
+    `_tree`). Without it, nothing is listed and every line is read as code. A
+    guess from part of the file, or a reading of the quotes that differs from
+    Python's, would hide real calls whenever it was wrong."""
     starts: dict[int, int] = {}
     nodes: list[ast.AST] = [tree]
     while nodes:
@@ -605,6 +663,23 @@ def _code_starts(lines: dict[int, str], whole: bool) -> dict[int, int]:
             starts[node.end_lineno] = len(end.encode()[:node.end_col_offset].decode(errors="ignore"))
         nodes.extend(ast.iter_child_nodes(node))
     return starts
+
+
+def _tree(lines: dict[int, str], whole: bool) -> ast.Module | None:
+    """A Python file, parsed, when `lines` is all of it (`whole`: its full
+    text, or a new file's diff, which shows every line). None when it doesn't
+    parse: a syntax error, or syntax newer than the Python running the review."""
+    if not whole or list(lines) != list(range(1, len(lines) + 1)) or not _utf8(lines):
+        return None
+    text = "\n".join(lines.values())
+    if len(text) > MAX_PARSE or "\r" in text:  # a lone CR is a line break to Python, not to `view`
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # an invalid escape like "\d" is a SyntaxWarning
+            return ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
 
 
 def _utf8(lines: dict[int, str]) -> bool:
@@ -723,6 +798,27 @@ def _sql(path: str, number: int, text: str, ext: str, own_tag: bool = False) -> 
                 confidence=0.7,
             )]
     return []
+
+
+def _query_values(lines: dict[int, str], whole: bool, ext: str, tree: ast.Module | None) -> Values | sql_values_php.Values | None:
+    """What the values in a Python or PHP file come from, when all of it is at hand and Python's parses."""
+    text = "\n".join(lines.values())
+    if ext == ".php":
+        return sql_values_php.Values(text) if whole and len(text) <= MAX_PARSE and list(lines) == list(range(1, len(lines) + 1)) else None
+    try:
+        return Values(tree, text, lambda sql: bool(_SQL.search(sql.replace("\n", " ")))) if tree else None
+    except RecursionError:
+        return None
+
+
+def _all_fixed(values: Values | sql_values_php.Values, number: int, text: str, start: int) -> bool:
+    """Whether the SQL on a line is put together only from what can't hold a stranger's quote. Its code starts there, after a comment."""
+    if isinstance(values, sql_values_php.Values):
+        return all(values.fixed_at(number, start + at) for at, _, _, body in _scan(text, ".php")[1] if body and _SQL.search(body))
+    try:
+        return values.fixed_on(number)
+    except RecursionError:  # an expression hundreds of parts long
+        return False
 
 
 # ── CORS ─────────────────────────────────────────────────────────────────

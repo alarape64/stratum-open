@@ -6,7 +6,7 @@ import pytest
 
 from stratum_open.checks import agents, patterns, run_checks, unreadable, workflows
 from stratum_open.diff import parse_diff
-from stratum_open.policy import AlwaysHuman, Checks, Dependencies, Policy
+from stratum_open.policy import AlwaysHuman, Checks, Dependencies, Policy, parse_policy
 
 
 def diff(path, added=(), removed=(), context=(), *, start=1, new=False):
@@ -41,6 +41,18 @@ def test_a_protected_path_needs_a_maintainer():
     assert finding.needs_human and finding.severity == "medium" and finding.category == "workflow"
     assert finding.source == "check" and finding.path == ".stratum/policy.yml" and finding.line_start is None
     assert "protected" in finding.detail
+
+
+def test_a_path_protected_by_default_isnt_said_to_be_the_projects_choice():
+    """Most repositories have no policy file: "this project's policy" would send their maintainers looking for one."""
+    text = diff(".github/workflows/ci.yml", ["name: CI"])
+    for policy in (Policy(), parse_policy("triage:\n  enabled: true\n"), parse_policy("always_human: [")):
+        detail = only(run(text, policy), "paths/always-human").detail
+        assert "protected by default" in detail and "this project's policy" not in detail
+    own = AlwaysHuman(paths=(".github/**",))
+    for policy in (parse_policy("always_human:\n  paths: ['.github/workflows/**', '.stratum/**']\n"), replace(Policy(), always_human=own)):
+        detail = only(run(text, policy), "paths/always-human").detail
+        assert "protected by this project's policy" in detail and "by default" not in detail
 
 
 def test_an_ordinary_path_is_not_protected():
@@ -2069,3 +2081,107 @@ def test_bandit_runs_as_a_process_with_a_time_limit(monkeypatch):
     monkeypatch.setattr(bandit.subprocess, "run", too_slow)
     [error] = [f for f in run_checks(files, Policy(), contents={"tool.py": source}) if f.rule == "checks/error"]
     assert "Bandit took longer than 15 s" in error.detail
+
+
+# ── secrets in tests that aren't in a test file ──────────────────────────
+
+RUST = """
+fn connect() {{
+    let password = "{0}";
+}}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {{
+    use super::*;
+
+    fn login() {{
+        let password = "{1}";
+    }}
+}}
+
+pub const TOKEN: &str = "{2}";
+"""
+# Put together here, so that this file has no key in it.
+MADE_BY_A_PROGRAM = ["a8f3k2l9q0w8" + "e7r6", "aFDbbDdGiUSGCgRbCvAHpM" + "NokcQDnIDbDhaVYb", "kQzWv7Rt" + "LmXpBnYc"]
+MADE_UP = ["hunter22", "correct-horse-battery-staple", "signInWithThisPassword"]
+
+
+def secrets(path, lines, **kwargs):
+    return [f.line_start for f in run(diff(path, lines, new=True), **kwargs) if f.rule == "code/secret"]
+
+
+def test_a_made_up_password_in_a_rust_files_own_tests_is_not_a_secret():
+    for value in MADE_UP:
+        lines = RUST.format("hunter22", value, "s3cret-token").strip("\n").split("\n")
+        assert secrets("src/lib.rs", lines) == [2, 15]
+
+
+@pytest.mark.parametrize("value", [*MADE_BY_A_PROGRAM, "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"])
+def test_a_key_that_a_program_made_is_a_secret_in_a_rust_files_own_tests_too(value):
+    lines = RUST.format("hunter22", value, "s3cret-token").strip("\n").split("\n")
+    assert secrets("src/lib.rs", lines) == [2, 11, 15]
+
+
+@pytest.mark.parametrize("header, attribute, expected", [
+    ("mod tests {", "", []),  # git names the module that the hunk is in
+    ("impl Client {", "", [41]),
+    ("impl Client {", "#[cfg(test)]\n mod tests {", []),
+    ("impl Client {", "#[cfg(not(test))]\n mod live {", [43]),
+    ("impl Client {", '#[cfg(any(test, feature = "demo"))]\n mod demo {', [43]),  # built for more than the tests
+    ("impl Client {", "#[cfg(test)]\n use super::fake;", [43]),  # only one import is for the tests
+    ("impl Client {", "#[cfg(test)]\n impl Client {", []),
+    ("impl Client {", "#[cfg(all(unix, test))]\n mod checks {", []),
+    ("impl Client {", "#[cfg(all(unix, not(test)))]\n mod live {", [43]),
+    # The module can have ended just above the hunk, or in it.
+    ("mod tests {", "#[inline]\n impl Client {", [43]),
+    ("mod tests {", "/// Signs in.\n #[inline(always)] impl Client {", [43]),
+    ("mod tests {", "}\n \n impl Client {", [44]),
+])
+def test_an_edit_to_a_rust_file_says_whether_its_in_the_tests(header, attribute, expected):
+    context = f" {attribute}\n" if attribute else ""
+    count = len(context.splitlines()) + 1
+    text = (f"diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -40,{count} +40,{count + 1} @@ {header}\n"
+            f"{context}     fn login() {{\n+        let password = \"hunter22\";\n")
+    assert [f.line_start for f in run(text) if f.rule == "code/secret"] == expected
+
+
+def test_a_rust_module_that_isnt_the_tests_anymore_is_read_in_full():
+    text = ("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-mod tests {\n+mod login {\n     use super::*;\n"
+            "@@ -40,1 +40,2 @@ mod tests {\n     fn login() {\n+        let password = \"hunter22\";\n")
+    assert [f.line_start for f in run(text) if f.rule == "code/secret"] == [41]
+
+
+@pytest.mark.parametrize("end", ["}", "    }", "    } }"])
+def test_code_below_a_rust_files_tests_is_read_in_full_however_they_end(end):
+    assert secrets("src/lib.rs", ["#[cfg(test)]", "mod tests {", '    const PASSWORD: &str = "hunter22";', end, 'pub const PASSWORD: &str = "hunter22";']) == [5]
+
+
+def test_a_rust_files_text_from_before_the_push_says_nothing_of_its_new_lines():
+    text = diff("src/lib.rs", ['    let password = "hunter22";'], start=3)
+    assert "code/secret" in rules(run(text, contents={"src/lib.rs": "#[cfg(test)]\nmod tests {\n    use super::*;\n}\n"}))
+
+
+@pytest.mark.parametrize("path", ["src/tests.rs", "src/test.rs", "src/net/http_test.rs", "shop/tests.py", "shop/user_tests.py", "e2e/run.sh", "src/fake_camera.rs", "src/camera_mock.rs"])
+def test_a_made_up_password_in_a_test_by_another_name_is_not_a_secret(path):
+    for value in MADE_UP:
+        assert secrets(path, [f'password = "{value}"']) == []
+    for value in MADE_BY_A_PROGRAM:
+        assert secrets(path, [f'password = "{value}"']) == [1]
+
+
+@pytest.mark.parametrize("path", ["src/latest.rs", "src/contests.py", "src/attest.rs", "src/protests/run.py", "src/fakes.rs", "src/fake_news.py", "mock_exam.ts", "test.py", "app/worker/test.py"])
+def test_a_path_that_only_looks_like_a_test_is_read_in_full(path):
+    assert secrets(path, ['password = "hunter22"']) == [1]
+
+
+@pytest.mark.parametrize("token", ["ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789", "AKIA" + "ABCDEFGHIJKLMNOP"])
+def test_a_token_typed_in_order_is_a_secret_only_outside_of_tests(token):
+    line = [f'const value = "{token}"']
+    assert secrets("jobs/run_test.go", line) == secrets("src/tests.rs", line) == [] and secrets("jobs/run.go", line) == [1]
+
+
+@pytest.mark.parametrize("old, new, value", [("src/tests.rs", "src/login.rs", "hunter22"), ("tests/README.md", "e2e/README.md", MADE_BY_A_PROGRAM[0])])
+def test_a_file_moved_to_where_more_secrets_are_reported_is_read_for_them(old, new, value):
+    text = f"diff --git a/{old} b/{new}\nsimilarity index 100%\nrename from {old}\nrename to {new}\n"
+    assert "code/secret" in rules(run(text, contents={new: f'const PASSWORD: &str = "{value}";\n'}))

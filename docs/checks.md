@@ -20,9 +20,11 @@ A quiet run doesn't prove much. Each rule reports only shapes it's sure of, so i
 | `code/missing-await` | Medium | A Python coroutine called without `await`, when the same call is awaited elsewhere in the file |
 | `code/await-sync-file` | High | `await` on a method of a plain Python file from `open()`, which raises an error |
 
+*(after 0.3.0)* In Python, `code/sql` leaves a query alone when everything put into it is a constant of the same file, a number, or a value whose quotes are doubled, as in `"'" + name.replace("'", "''") + "'"`, and nothing else is added to it later in the file. A quoted value counts only in a file that imports a driver for SQLite, DuckDB or Postgres and names no library or database where doubling may not be enough, such as SQLAlchemy or MySQL. In PHP, it leaves a query alone when what's put into it is fixed text, an `int`, or a row of question marks for a prepared statement, as in `$in = implode(',', array_fill(0, count($ids), '?'))`. Anything the check can't follow, such as an attribute, an imported name, or a query handed to a function it doesn't know, is still reported.
+
 Save your source files as UTF-8, since these read every file that way.
 
-In test files, only the secrets with a known shape are reported. Values in files named like `config.example` are left alone.
+In test files, only the secrets with a known shape are reported. *(after 0.3.0)* The tests inside a Rust file, Rust files such as `fake_server.rs`, `tests.rs`, `tests.py` and an `e2e/` folder are tests too, but there a password or key is also reported when it looks generated. Values in files named like `config.example` are left alone.
 
 *(after 0.3.0)* In a `.env` file or a Dockerfile, the value needs no quotes: `API_KEY=...`, `ENV API_KEY=...`, `ENV API_KEY ...` and `ARG API_KEY=...` count too. There it also has to look generated, with 12 or more letters and digits in a row and no order to them. So a password you'd set for a local database (`postgres`, `password123`) isn't reported, and neither is a real one that's short or made of words.
 
