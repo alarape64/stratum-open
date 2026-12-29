@@ -48,10 +48,11 @@ class FakeGitLabServer:
         self.notes: dict[int, list[dict[str, Any]]] = {}  # iid -> every note, threads' included
         self.discussions: dict[int, list[dict[str, Any]]] = {}
         self.statuses: dict[str, list[dict[str, Any]]] = {}  # sha -> jobs and statuses, the CI's and Stratum's
+        self.pipelines: dict[int, str] = {}  # pipeline id -> the commit it runs on, where a test says; a status in it has to be on that one
         self.posted: list[dict[str, Any]] = []  # the statuses Stratum posted, as they stand
         self.status_history: list[tuple[int, str]] = []  # (status id, state) for each post
         self.labels: dict[str, dict[str, Any]] = {}
-        self.closes: dict[int, list[int]] = {}
+        self.closes: dict[int, list[int | str]] = {}  # iid -> the issues it closes; text for one in Jira or another external tracker
         self.mr_commits: dict[int, list[dict[str, Any]]] = {}  # iid -> its commits, as /merge_requests/:iid/commits lists them
         self.parents: dict[str, str] = {}  # head -> the head before it, for merge_base
         self.changed: dict[tuple[str, str], list[str]] = {}  # (from, to) -> paths, for compare
@@ -61,6 +62,8 @@ class FakeGitLabServer:
         self.errors: list[str] = []
         self.per_page_cap = 100
         self.links = True  # False: no Link header, as behind a proxy that drops it; x-next-page still says
+        self.next_page = True  # False: only the Link header says
+        self.link_origin = ""  # the address GitLab is set up with, which its links name, when it isn't the one it's asked at
         self.has_diffs_endpoint = True  # False: a GitLab before 15.7, which only has /changes
         self.role = 30  # the token's: 30 is a Developer, 20 a Reporter
         self.scope = "api"  # the token's; with "read_api" it can only read
@@ -223,6 +226,8 @@ def _handler(fake: FakeGitLabServer) -> type[BaseHTTPRequestHandler]:
                     if failure["times"] > 0 and failure["method"] == method and failure["path"].search(path):
                         failure["times"] -= 1
                         raise _Reply(failure["status"], failure["body"] or {"message": f"{failure['status']} scripted"})
+                if "\\u0000" in json.dumps(body):  # before anything else, GitLab refuses a request that holds a NUL
+                    raise _Reply(400, "Bad Request")
                 if self.headers.get("PRIVATE-TOKEN") != fake.token:
                     raise _Reply(401, {"message": "401 Unauthorized"})
                 if fake.scope != "api" and method != "GET":
@@ -263,11 +268,11 @@ def _handler(fake: FakeGitLabServer) -> type[BaseHTTPRequestHandler]:
             page = int(query.get("page", 1))
             chunk = items[(page - 1) * per_page: page * per_page]
             more = page * per_page < len(items)
-            headers = {"x-page": str(page), "x-per-page": str(per_page), "x-total": str(len(items)), "x-next-page": str(page + 1) if more else ""}
+            headers = {"x-page": str(page), "x-per-page": str(per_page), "x-total": str(len(items)), "x-next-page": str(page + 1) if more and fake.next_page else ""}
             if more and fake.links:
                 rest = {**query, "page": str(page + 1), "per_page": str(per_page)}
                 path = "/".join(urllib.parse.quote(s, safe="") for s in segments)
-                headers["Link"] = f'<{fake.url}/{path}?{urllib.parse.urlencode(rest)}>; rel="next"'
+                headers["Link"] = f'<{fake.link_origin or fake.origin}{fake.prefix}/{path}?{urllib.parse.urlencode(rest)}>; rel="next"'
             return 200, chunk, headers
 
         def _developer(self) -> None:
@@ -322,13 +327,15 @@ def _handler(fake: FakeGitLabServer) -> type[BaseHTTPRequestHandler]:
                 paths = fake.changed.get((q.get("from", ""), q.get("to", "")), [])
                 return 200, {"commits": [], "diffs": [{"old_path": p, "new_path": p} for p in paths], "compare_timeout": False}, {}
             if rest[:2] == ["repository", "commits"] and len(rest) == 4 and rest[3] == "statuses" and method == "GET":
-                return self._page([x for x in fake.statuses.get(rest[2], []) if x.get("ref", q.get("ref")) == q.get("ref")], q, s)
+                return self._page([x for x in fake.statuses.get(rest[2], []) if not q.get("ref") or x.get("ref", q["ref"]) == q["ref"]], q, s)
             if rest == ["repository", "commits"] and method == "GET":
                 return 200, fake.commits_by_author.get(q.get("author", ""), []), {}
             if rest[:1] == ["statuses"] and len(rest) == 2 and method == "POST":
                 self._developer()
                 if body.get("state") not in ("pending", "running", "success", "failed", "canceled", "skipped"):
                     raise _Reply(400, {"error": "state does not have a valid value"})
+                if fake.pipelines.get(body.get("pipeline_id"), rest[1]) != rest[1]:
+                    raise _Reply(404, {"message": "404 Pipeline for pipeline_id, sha and ref Not Found"})
                 name = body.get("name") or "default"
                 # A pipeline shows one status per name. One that's pending or running moves to the new state, and GitLab refuses a move
                 # to the state it's in; a finished one is replaced by a new status, even with the same state.
@@ -387,7 +394,8 @@ def _handler(fake: FakeGitLabServer) -> type[BaseHTTPRequestHandler]:
             if rest == ["raw_diffs"] and method == "GET":
                 return 200, fake.raw_diffs[iid], {}
             if rest == ["closes_issues"] and method == "GET":
-                return self._page([{"iid": n, "id": 100 + n, "project_id": fake.project_id} for n in fake.closes.get(iid, [])], q, s)
+                return self._page([{"id": n, "title": "Fix it"} if isinstance(n, str) else {"iid": n, "id": 100 + n, "project_id": fake.project_id}
+                                   for n in fake.closes.get(iid, [])], q, s)
             if rest == ["commits"] and method == "GET":
                 return self._page(fake.mr_commits.get(iid, []), q, s)
             if rest == ["notes"]:

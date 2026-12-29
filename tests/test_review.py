@@ -95,6 +95,20 @@ def test_reindent_restores_indentation_only_where_the_block_carries_on():
     assert _reindent("print(result)", file, 7, 7) == "print(result)"
 
 
+@pytest.mark.parametrize("line, written, offered", [
+    ("    b = 1", "```python\n    b = 2\n    c = 3\n```", "    b = 2\n    c = 3"),
+    ("    b = 1", "```\n\n```\n", None),
+    ("```sh", "```bash\n$ make\n```", "```bash\n$ make\n```"),  # it's what this file is written in
+])
+def test_the_fences_around_a_replacement_arent_a_part_of_it(line, written, offered):
+    assert one_finding(["first", line, "last"], 2, code=line, replacement=written).replacement == offered
+
+
+def test_a_code_block_written_for_a_markdown_file_keeps_its_fences():
+    block = "```sh\nmake install\n```"
+    assert one_finding(["Run this:", "make install"], 2, "README.md", code="make install", replacement=block).replacement == block
+
+
 def test_without_a_quote_a_replacement_is_never_offered():
     data = json.loads(answer())
     del data["findings"][0]["code"]
@@ -151,9 +165,9 @@ def test_a_replacement_is_only_offered_where_the_quote_matched_blank_lines_and_a
     assert (finding.replacement is not None) == offered
 
 
-def one_finding(lines, start, **fields):
-    text = f"diff --git a/a.x b/a.x\nnew file mode 100644\n--- /dev/null\n+++ b/a.x\n@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
-    data = {"file": "a.x", "line": start, "severity": "medium", "category": "bug", "title": "t", "detail": "d", **fields}
+def one_finding(lines, start, path="a.x", **fields):
+    text = f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+    data = {"file": path, "line": start, "severity": "medium", "category": "bug", "title": "t", "detail": "d", **fields}
     [finding] = review(title="t", description="d", files=parse_diff(text), policy=parse_policy(None),
                        model=FakeModel(json.dumps({"summary": "s", "findings": [data]}))).findings
     return finding
@@ -613,6 +627,29 @@ def test_a_clean_answer_stays_clean_when_the_prose_after_it_holds_braces():
     assert result.complete and result.summary.startswith("Switches")
 
 
+@pytest.mark.parametrize("before", ["The query has {user_id} in it.\n\n", "```js\nfunction f() { return x }\n```\n\n", "Is {a} or {b: [1} meant?\n```json\n"])
+def test_an_answer_after_code_with_braces_is_read_whole(before):
+    result = run(FakeModel(before + answer(findings=[])))
+    assert result.complete and not result.unusable and result.summary.startswith("Switches")
+    [found] = run(FakeModel(before + answer())).findings
+    assert found.title == "SQL injection"
+
+
+@pytest.mark.parametrize("cut", [
+    'Is {a} meant?\n{"summary": "It returns {"findings": []}", "findings": [{"file": "a',
+    "Is {a} meant?\n{'findings': []}\n{'summary': 'It returns {x}', 'findings': [{'file': 'a",
+    '{"summary": "It returns {"findings": []} now',
+])
+def test_json_quoted_in_an_answer_thats_cut_off_isnt_the_answer(cut):
+    assert not run(FakeModel(cut)).complete
+
+
+@pytest.mark.parametrize("quoted", ["{'findings': [{'id': 1}]}", "{user_id} or {'findings': [{'id': 1}]}", "an unclosed { before the name"])
+def test_a_clean_answer_stays_whole_when_its_summary_quotes_braces(quoted):
+    result = run(FakeModel(answer(findings=[], summary=f"Returns {quoted} now.")))
+    assert result.complete and result.summary == f"Returns {quoted} now."
+
+
 def test_near_json_and_mojibake_are_read():
     from stratum_open.model import repair_text
 
@@ -738,6 +775,7 @@ def test_verify_keeps_a_finding_when_its_check_fails_or_is_unclear():
     ('{"real": "no, it cannot be zero"}', 1),
     ('{"real": "  NO! x is 1"}', 1),
     ('{real: no, why: x is 1}', 1),
+    ('The query has {user_id} in it.\n{"real": "no"}', 1),
     ('{"real": true}', 0),
     ('{"real": "yes"}', 0),
     ('{"real": "maybe"}', 0),

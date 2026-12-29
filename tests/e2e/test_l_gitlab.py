@@ -177,12 +177,34 @@ def test_triage_labels_and_status_off(gl, fake_model):
     assert gl.requests_to("GET", r"/merge_requests/7/closes_issues$")
 
 
+def test_a_merged_results_pipeline_gets_the_status_and_its_jobs_count_as_ci(gl, fake_model, capsys):
+    gl.set_policy("triage:\n  enabled: true\n")
+    gl.add_mr(7, diff=FIXED)["head_pipeline"]["ref"] = "refs/merge-requests/7/merge"
+    merge = gl.pipelines[77] = "e" * 40  # the merge commit GitLab made for the pipeline
+    gl.statuses[merge] = [{"name": "tests", "status": "failed", "ref": "refs/merge-requests/7/merge", "pipeline_id": 77}]
+    fake_model.default = Response.ok(json_reply([]))
+    assert ci.main(env_for(gl, fake_model, CI_COMMIT_SHA=merge, CI_MERGE_REQUEST_SOURCE_BRANCH_SHA=HEAD)) == 0
+    assert "couldn't" not in capsys.readouterr().out
+    [status] = gl.posted_statuses(merge)
+    assert (status["name"], status["status"], status["pipeline_id"]) == ("Stratum", "success", 77)
+    assert gl.mrs[7]["labels"] == ["triage: needs work"]
+
+
 def test_an_mr_without_a_required_section_needs_work(gl, fake_model):
     gl.add_mr(7, diff=DIFF, description="Adds a thing.\n\n## AI disclosure\n\nNone used.\n")
     gl.set_policy('triage:\n  enabled: true\n  require_sections: ["AI disclosure", "How was it tested"]\n')
     assert ci.main(env_for(gl, fake_model)) == 0
     assert gl.mrs[7]["labels"] == ["triage: needs work"]
     assert "- The description doesn't have every section this project asks for: add `How was it tested`.\n" in gl.summary_notes(7)[0]["body"]
+
+
+def test_an_mr_that_closes_a_jira_issue_has_a_linked_issue(gl, fake_model):
+    gl.add_mr(7, diff=FIXED)
+    gl.closes[7] = ["SHOP-123"]
+    gl.set_policy("triage:\n  enabled: true\n  require_linked_issue: true\n  close_without_issue: true\n")
+    assert ci.main(env_for(gl, fake_model)) == 0
+    assert "Linked to `SHOP-123`." in gl.summary_notes(7)[0]["body"]
+    assert (gl.mrs[7]["state"], gl.mrs[7]["labels"]) == ("opened", ["triage: ready"])
 
 
 def test_the_summary_names_the_other_open_mrs_that_close_its_issues(gl, fake_model):
@@ -337,9 +359,10 @@ def test_the_inline_comments_go_one_per_request_through_the_runner(gl, fake_mode
 # ── pagination ───────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("links", [True, False], ids=["link-header", "x-next-page-only"])
-def test_every_page_is_read(gl, fake_model, links):
-    gl.links = links
+@pytest.mark.parametrize("fields", [{"next_page": False}, {"links": False}, {"link_origin": "http://127.0.0.1:1"}],
+                         ids=["link-header-only", "x-next-page-only", "links-to-another-address"])
+def test_every_page_is_read(gl, fake_model, fields):
+    vars(gl).update(fields)
     gl.per_page_cap = 20
     gl.add_mr(7, diff=DIFF)
     env = env_for(gl, fake_model)
@@ -610,6 +633,14 @@ def test_a_model_line_that_reads_as_a_quick_action_is_escaped(gl, fake_model):
     text = gl.posted_text()
     assert "\\n/approve" not in text and "\\n/merge" not in text
     assert "\\\\/approve" in text  # \/approve: shown as /approve, not run
+
+
+def test_a_nul_in_the_models_text_doesnt_cost_the_review(gl, fake_model):
+    gl.add_mr(7, diff=DIFF)
+    fake_model.queue(Response.ok(json_reply([sql_finding(title="Cut at a \0 byte", replacement="    cur = '\0'")], summary="Stops at a \0 byte.")))
+    assert ci.main(env_for(gl, fake_model)) == 0
+    assert "Stops at a  byte." in gl.summary_notes(7)[0]["body"]
+    assert any("Cut at a byte" in t["notes"][0]["body"] and "suggestion:" not in t["notes"][0]["body"] for t in gl.threads(7))
 
 
 def test_ci_state_ignores_stratums_own_job_and_allowed_failures(gl):

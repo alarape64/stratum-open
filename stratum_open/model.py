@@ -22,12 +22,16 @@ import yaml
 from stratum_open.policy import PROVIDERS, Policy, endpoint_off
 from stratum_open.util import REDACTED, redact, retry_after
 
-RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+RETRY_STATUSES = {408, 429, 500, 502, 503, 504, 529}  # 529: Anthropic's API is overloaded
 # A server refusing the request itself (too big for its context, say): sending the same input again gets the same.
 REFUSED_STATUSES = {400, 413, 422}
 NO_KEY = "there's no key"  # how the error of a call that was never made starts
 THE_KEY = "STRATUM_MODEL_API_KEY (`model-api-key` in the Action)"
 _STARRED = re.compile(r"(?<!\S)\S*?\*{3,}\S*")  # a key with its middle starred out, which still shows how it starts and ends
+# What a model thought before it answered, on a server that leaves it in the reply. Only where the reply opens it: a lone
+# `</think>` is no reason to drop what's before it, which may be the answer. Cut off while it still thinks, a reply has no answer
+# in it. One that ends with an object or a code block wasn't cut off: the model never closed the thought, or answered in it.
+_THOUGHT = re.compile(r"\A\s*<think>(?:.*?</think>(?=\s*\S)|(?!.*(?:\}|```)\s*(?:</think>\s*)?\Z).*)", re.DOTALL)
 _FENCE_ANYWHERE = re.compile(r"```[a-zA-Z]*[ \t]*\n(?:(.*?)\n[ \t]*```|.*)", re.DOTALL)  # no group: a fence that never closes
 _TRAILING_COMMA = re.compile(r",\s*([}\]])")
 # An escape of JSON's (the group), or else a backslash the model left as it is in the regex or Windows path it quotes. `\b` and
@@ -108,6 +112,7 @@ class Model:
                           repeats=isinstance(exc, requests.ReadTimeout))  # it took the request: not an outage
         except ModelError as exc:
             reply = Reply("", self.name, 0, error=str(exc), repeats=exc.status in REFUSED_STATUSES)
+        reply.text = _THOUGHT.sub("", reply.text)
         reply.seconds = time.monotonic() - started
         return reply
 
@@ -201,7 +206,7 @@ class Model:
             except ModelError as exc:
                 # OpenAI's reasoning models refuse max_tokens and name the field they take instead. It's sent only to a
                 # server that names it: one that doesn't know it may ignore it, and answer with no limit at all.
-                if exc.status in (400, 422) and "max_tokens" in body and "max_completion_tokens" in str(exc):
+                if exc.status in (400, 422) and "max_tokens" in body and "max_completion_tokens" in exc.said:
                     body["max_completion_tokens"] = body.pop("max_tokens")
                     continue
                 optional = next((key for key in ("reasoning_effort", "chat_template_kwargs", "response_format", "temperature") if key in body), None)
@@ -209,11 +214,13 @@ class Model:
                 if exc.status not in (400, 422) or optional is None:
                     raise
                 # The one the error names goes first: dropping `reasoning_effort` over a refused temperature lets the model think at length.
-                del body[next((key for key in (optional, "response_format", "temperature") if key in body and key in str(exc)), optional)]
+                del body[next((key for key in (optional, "response_format", "temperature") if key in body and key in exc.said), optional)]
         choices = data.get("choices")
         first = choices[0] if isinstance(choices, list) and choices else None
         message = first.get("message") if isinstance(first, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):  # Mistral's, from a model that thinks: a chunk of its thinking, then its answer
+            content = "".join(str(chunk.get("text") or "") for chunk in content if isinstance(chunk, dict) and chunk.get("type") == "text")
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return Reply(
             content if isinstance(content, str) else "", str(data.get("model") or self.name), 0,
@@ -227,12 +234,15 @@ class Model:
         headers = {"Content-Type": "application/json", **self._auth()}
         server = self.hosted_by or "the model server"
         for attempt in range(self.retries + 1):
-            response = self.session.post(url, json=body, headers=headers, timeout=self.timeout)
+            try:
+                response = self.session.post(url, json=body, headers=headers, timeout=self.timeout)
+            except (UnicodeEncodeError, requests.exceptions.InvalidHeader):
+                raise ModelError(f"the key has a character that can't be sent, such as a line break or an invisible one; check {THE_KEY}", 0) from None
             if response.status_code in RETRY_STATUSES and attempt < self.retries:
                 time.sleep(min(30.0, retry_after(response.headers.get("Retry-After"), 2 * 3**attempt)))
                 continue
             if not response.ok:
-                raise ModelError(f"{server} answered {response.status_code}: {self._refusal(response)}", response.status_code)
+                raise ModelError(f"{server} answered {response.status_code}: {self._refusal(response)}", response.status_code, self._excerpt(response.text, 500))
             if not response.content.strip():
                 raise ModelError(f"{server} sent an empty reply", response.status_code)
             try:
@@ -268,9 +278,10 @@ class Model:
 
 
 class ModelError(Exception):
-    def __init__(self, message: str, status: int):
+    def __init__(self, message: str, status: int, said: str = ""):
         super().__init__(message)
         self.status = status
+        self.said = said  # more of the server's words than the message has: a proxy such as LiteLLM puts its own first
 
 
 def is_model_failure(exc: BaseException, model: Any = None) -> bool:
@@ -391,6 +402,7 @@ def repair_text(text: str, *, straighten: bool = False) -> str:
     return text.replace("�", "")
 
 
+_LINE_BRACE = re.compile(r"^[ \t]*\{", re.MULTILINE)
 _FILLED = r'"%s"\s*:\s*+\[?\s*(?=\{)'  # a key that holds an object, in a list or without one
 
 
@@ -422,11 +434,13 @@ def parse_json(text: str, key: str = "") -> Any | None:
     other: dict | None = None
     for block in blocks:
         start = block.find("{")
-        tries = 0
+        tries, broken = 0, -1
+        named = re.search(rf"""\b{key}\b["']?\s*:""", block) if key else None
         while start >= 0 and tries < 50:
             # A complete but empty object here is a "{}" in the prose before the answer: look past it.
             # A broken object is the answer itself, cut off or near-JSON: stop here and let YAML, then
             # `salvage`, have it, rather than mistake one of its complete inner objects for the answer.
+            # Unless it's code in the prose, as in `{user_id}`: an answer after it starts its own line and is the first to name the key.
             tries += 1
             body = block[start:]
             decoded = None
@@ -437,15 +451,18 @@ def parse_json(text: str, key: str = "") -> Any | None:
                 except (ValueError, RecursionError):
                     continue
             if decoded is None:
-                break
+                broken = start if broken < 0 else broken
+                line = _LINE_BRACE.search(block, start + 1, named.start()) if named else None
+                start = line.end() - 1 if line else -1
+                continue
             if isinstance(decoded, dict) and decoded and (not key or decoded.get(key)):
                 return decoded
-            if isinstance(decoded, dict) and (not other or key in decoded and key not in other):
+            if isinstance(decoded, dict) and (not other and broken < 0 or key in decoded and key not in (other or {})):
                 other = decoded
             start = block.find("{", start + 1)
         end = block.rfind("}")
-        if start >= 0 and start < end:
-            near = block[start: end + 1]
+        if 0 <= broken < end:
+            near = block[broken: end + 1]
             try:
                 depth = 0
                 for event in yaml.parse(near):
@@ -457,8 +474,9 @@ def parse_json(text: str, key: str = "") -> Any | None:
                 value = yaml.safe_load(near)
             except Exception:  # not only YAMLError: a date like 2024-13-45, `!!int ''`, `!!bool x`
                 value = None
-            if isinstance(value, dict) and value and (not key or key in value or other is None):
+            if isinstance(value, dict) and value and (not key or value.get(key) or key in value and key not in (other or {})):
                 return value
+            other = other or (value if isinstance(value, dict) else None)
     # When what the key holds is in an object that didn't parse, that's the answer, cut off, and `other` was only quoted before it.
     return None if key and re.search(_FILLED % key, text) else other
 

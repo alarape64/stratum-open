@@ -89,7 +89,7 @@ def test_connection_dropped_mid_response(pr, fake_model, make_context, make_mode
     checks_only(pr, outcome, logs, says="couldn't reach the model")
 
 
-@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504, 529])
 def test_http_error_statuses_are_retried_a_bounded_number_of_times(pr, fake_model, make_context, make_model, logs, status):
     fake_model.queue(*[Response.status(status, headers={"Retry-After": "0"})] * 5)
     outcome = review_pull(make_context(model=make_model(retries=2)), 7)
@@ -132,6 +132,13 @@ def test_api_key_is_sent_but_never_leaks(pr, fake_model, make_context, logs):
     assert key not in pr.posted_text(), "the server echoed the key back; it must not reach the PR"
     assert_contract(pr, number=7, head=HEAD, logs=logs, secrets=[key])
     assert all(f.source == "check" for f in outcome.findings)
+
+
+@pytest.mark.parametrize("extra", ["\u200b", "\nx"])  # pasted along with the key
+def test_a_key_that_cant_be_sent_is_named_as_the_reason(pr, fake_model, make_context, make_model, logs, extra):
+    outcome = review_pull(make_context(model=make_model(api_key="k3y-for-tests" + extra)), 7)
+    checks_only(pr, outcome, logs, says="the key has a character that can't be sent")
+    assert "k3y-for-tests" not in summary_text(pr) + "".join(map(str, logs))
 
 
 def test_endpoint_returns_html_with_status_200(pr, fake_model, make_context, logs):

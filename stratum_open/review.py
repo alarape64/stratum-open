@@ -520,7 +520,7 @@ def verify_findings(findings: list[Finding], files: list[FileDiff], policy: Poli
         calls.append(call)
         if log and policy.review.log_prompts:
             log(system + "\n\n" + user, reply.text)
-        data = parse_json(reply.text) if reply.ok else None
+        data = parse_json(reply.text, "real") if reply.ok else None
         if isinstance(data, dict) and _verification_rejected(data.get("real")):
             dropped += 1
         else:
@@ -709,6 +709,10 @@ def _worse(answer: str, current: str) -> bool:
     return order[answer] > order.get(current, 0)
 
 
+# A replacement written as a code block. In a suggestion its fences would be part of the code, as they may be meant to be in Markdown.
+_FENCED = re.compile(r"\A\s*```[^\n`]*\n(.*)\n[ \t]*```\s*\Z", re.DOTALL)
+
+
 def _to_finding(raw: dict[str, Any], file: FileDiff) -> Finding | None:
     # A path or a detail is written after it on one line, and a backtick left open here would open the code there.
     # Its own line breaks go, or what follows them would read as a part of the summary that no model wrote.
@@ -731,13 +735,15 @@ def _to_finding(raw: dict[str, Any], file: FileDiff) -> Finding | None:
         else:
             start = end = None
     replacement = raw.get("replacement")
+    if isinstance(replacement, str) and "```" not in code and not file.path.lower().endswith((".md", ".mdx", ".markdown")):
+        replacement = _FENCED.sub(r"\1", replacement)
     replacement = replacement if isinstance(replacement, str) and replacement.strip() else None
     if replacement is not None and quoted:  # code that's on more lines than it came in was escaped twice
         replacement = _once(replacement, file.snippet(start, end), sure="\n" not in code and end > start)
     # A suggestion replaces the lines it sits on, so it's only offered where
     # the model showed which lines it meant: a quote that left out or added a
     # blank line would have its replacement drop or add one too. Nor is one
-    # with half an emoji, which `_text` changes: it isn't the code meant.
+    # with half an emoji or a NUL, which `_text` changes: it isn't the code meant.
     if replacement is not None and (not quoted or not exact or "..." in replacement
                                     or _text(replacement, len(replacement)) != replacement.strip()
                                     or _norm(replacement) == _norm(file.snippet(start, end))):
@@ -1154,5 +1160,5 @@ def one_line(text: str) -> str:
 def _text(value: Any, limit: int) -> str:
     if isinstance(value, list):
         value = " ".join(str(v) for v in value)
-    # A lone surrogate, half of an emoji's escape, can't be sent as UTF-8.
-    return str(value).strip()[:limit].encode("utf-8", "replace").decode("utf-8") if value is not None else ""
+    # A lone surrogate, half of an emoji's escape, can't be sent as UTF-8, and GitLab refuses a note with a NUL.
+    return str(value).replace("\0", "").strip()[:limit].encode("utf-8", "replace").decode("utf-8") if value is not None else ""

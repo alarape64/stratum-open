@@ -69,17 +69,20 @@ class GitLab:
     platform = "GitLab"
 
     def __init__(self, token: str, project: str | int, *, api: str, session: requests.Session | None = None,
-                 pipeline_id: int | None = None, target_url: str | None = None, statuses: bool = True):
+                 pipeline_id: int | None = None, target_url: str | None = None, statuses: bool = True, merged: tuple[str, str] | None = None):
         """`api` is the instance's /api/v4 URL (CI_API_V4_URL in a job), so a
         self-hosted GitLab works as gitlab.com does. `pipeline_id` and
         `target_url` put the commit status in the job's own pipeline and link
-        it to the job; `statuses=False` posts none."""
+        it to the job; `statuses=False` posts none. `merged`: the MR's head
+        and the merge commit that a merged results pipeline runs on instead;
+        GitLab keeps that pipeline's jobs and statuses on the merge commit."""
         self.project = str(project)
         self.repo = self.project
         self.api = api.rstrip("/")
         self.pipeline_id = pipeline_id
         self.target_url = target_url
         self.statuses = statuses
+        self._merged = dict([merged] if merged else [])
         self.session = session or requests.Session()
         self.session.headers.update({"PRIVATE-TOKEN": token, "User-Agent": "stratum-open"})
         self._mrs: dict[int, dict] = {}  # iid -> the MR as last read
@@ -128,8 +131,9 @@ class GitLab:
         return self.request("GET", path, params=params or None)
 
     def paginate(self, path: str, **params) -> Iterator[dict]:
-        """Every page: the `Link` header's next URL, as GitLab asks, or
-        `x-next-page` when a proxy dropped the link."""
+        """Every page: the one `x-next-page` numbers, or the `Link` header's
+        next URL when that's all there is. The link names the host GitLab is
+        set up with, which a job with STRATUM_GITLAB_API may not reach."""
         url: str | None = path
         query: dict | None = {"per_page": PER_PAGE, **params}
         while url:
@@ -141,10 +145,10 @@ class GitLab:
                 yield from (item for item in data if isinstance(item, dict))
             match = _NEXT.search(response.headers.get("Link", ""))
             following = (response.headers.get("x-next-page") or "").strip()
-            if match:
-                url, query = match.group(1), None
-            elif following.isdigit() and isinstance(data, list) and data:
+            if following.isdigit() and isinstance(data, list) and data:
                 url, query = path, {"per_page": PER_PAGE, **params, "page": int(following)}
+            elif match:
+                url, query = match.group(1), None
             else:
                 url = None
 
@@ -268,10 +272,11 @@ class GitLab:
 
     def linked_issues(self, number: int) -> list[int | str]:
         """The issues MR `number` closes: this project's by number, another
-        one's by URL, since its number alone names something else here."""
+        one's by URL, since its number alone names something else here, and
+        one in Jira or another external tracker by its key, all GitLab gives."""
         here = (self._mrs.get(number) or self.get(self._mr(number))).get("project_id")
-        return [i["iid"] if i.get("project_id") == here else i.get("web_url") or "an issue in another project"
-                for i in self.paginate(f"{self._mr(number)}/closes_issues") if isinstance(i.get("iid"), int)]
+        return [i["id"] if isinstance(i.get("id"), str) else i["iid"] if i.get("project_id") == here else i.get("web_url") or "an issue in another project"
+                for i in self.paginate(f"{self._mr(number)}/closes_issues") if isinstance(i.get("iid"), int) or isinstance(i.get("id"), str)]
 
     def same_issue_pulls(self, number: int) -> dict[int, list[str]]:
         """For each issue of this project that MR `number` closes, the other
@@ -298,10 +303,10 @@ class GitLab:
         GitLab lists the jobs of every pipeline on the commit, so one that
         ran in two ("Run pipeline" starts another) counts as it stands in the
         newer, unless it was skipped or not started there."""
-        params = {"ref": self._refs[sha]} if self._refs.get(sha) else {}
+        params = {"ref": self._refs[sha]} if self._refs.get(sha) and sha not in self._merged else {}
         last: dict[str | None, dict] = {}
         # An older GitLab (16.0) gives no pipeline_id: its order, oldest job first, is kept.
-        for s in sorted(self.paginate(f"{self._p}/repository/commits/{sha}/statuses", **params), key=lambda s: s.get("pipeline_id") or 0):
+        for s in sorted(self.paginate(f"{self._p}/repository/commits/{self._merged.get(sha, sha)}/statuses", **params), key=lambda s: s.get("pipeline_id") or 0):
             if s.get("name") not in ignore and (s.get("name") not in last or s.get("status") not in ("skipped", "manual")):
                 last[s.get("name")] = s
         states = [(s.get("status"), bool(s.get("allow_failure"))) for s in last.values()]
@@ -458,7 +463,7 @@ class GitLab:
             data["pipeline_id"] = self.pipeline_id
         elif self._refs.get(sha):
             data["ref"] = self._refs[sha][:255]
-        return self.request("POST", f"{self._p}/statuses/{sha}", json=data) or {}
+        return self.request("POST", f"{self._p}/statuses/{self._merged.get(sha, sha)}", json=data) or {}
 
     def ensure_label(self, name: str, color: str, description: str) -> None:
         url = f"{self._p}/labels/{quote(name, safe='')}"
