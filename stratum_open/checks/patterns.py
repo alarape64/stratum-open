@@ -150,7 +150,7 @@ _TOKENS = (
     ("an AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("an API key", re.compile(r"(?<![\w-])sk-[A-Za-z0-9_-]{20,}")),
     ("a Stripe key", re.compile(r"\b[rs]k_live_[A-Za-z0-9]{20,}")),
-    ("a Slack token", re.compile(r"\b(?:xox[abprs]-[A-Za-z0-9-]{10,}|xoxe-\d[A-Za-z0-9-]{50,}|xapp-\d-(?:[A-Z0-9]+-\d+-)?[A-Za-z0-9]{64})")),
+    ("a Slack token", re.compile(r"\b(?:xox[abprs]-(?=[a-z-]{0,9}[A-Z0-9])[A-Za-z0-9-]{10,}|xoxe-\d[A-Za-z0-9-]{50,}|xapp-\d-(?:[A-Z0-9]+-\d+-)?[A-Za-z0-9]{64})")),
     ("a Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
     ("an npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
     ("a PyPI token", re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}")),
@@ -158,8 +158,9 @@ _TOKENS = (
     # https://github.com/gitleaks/gitleaks). Docker Hub's lengths are from betterleaks (MIT), its successor,
     # and the rest from the providers: benchmark/results/2026-12-22-provider-tokens/notes.md says which.
     # A URL's slug or a class name can start with `gldt-`, and a method call or a host name with `hvs.`.
-    # So a short GitLab token needs a capital near its start, and a short Vault token a digit. Apple's
-    # HomeKit methods start with `hf_`, so a Hugging Face token needs two capitals together.
+    # So a short GitLab token needs a capital near its start, a short Vault token a digit, and a Slack token one
+    # or the other, since tests are full of `xoxb-valid-token`. Apple's HomeKit methods start with `hf_`, so a
+    # Hugging Face token needs two capitals together.
     # Left out, with others the notes name: GitLab's job token (`glcbt-`) stops working when its job ends, and
     # Glimt is a football club, with match pages whose slugs look like an incoming mail token (`glimt-`).
     ("a GitLab token", re.compile(r"\bgl(?:agent|dt|ffct|ft|pat|ptt|rtr?|soat)-(?=[a-z0-9_-]{0,19}[A-Z])[A-Za-z0-9_-]{20,}")),
@@ -209,15 +210,15 @@ _ENV_FILE = re.compile(
     r"|dev(?:el(?:opment)?|container)?)(?:[/._-]|$))"
     r"(?:.*/)?(?:[^/]*\.env(?:[._-][^/]*)?|\.envrc|(?:[^/]*\.)?(?:docker|container)file(?:[._-][^/]*)?)$"
 )
-# Left out: the names whose values a frontend's build puts in its pages, the keys that Stripe, Mapbox and PostHog give out
-# for a page to carry, and the key a new Django project starts with.
+# Left out: the names whose values a frontend's build puts in its pages, the values that start with `pk_` or `pk.`, as Stripe's
+# and Mapbox's keys for a page to carry do, and the key a new Django project starts with.
 # After `TOKEN= SHA=3f7a...` the token is empty: the value is the next name's.
 _UNQUOTED = re.compile(
     rf"""(?ix)
     (?:(?P<env>^\s*env\s+)|^\#+|(?<!\S))
     (?!\w*public_|vite_|react_app_|vue_app_|nuxt_env_|gatsby_|storybook_|mix_)
     {_NAME}(?:\s*=(?!\s+\w+=[^\s=])\s*|(?(env)\s+["']?|(?!)))
-    (?P<q>)(?P<value>(?!pk[._]|phc_|django-insecure-)[^\s"'`]+)(?(env)["']?)(?!\S)
+    (?P<q>)(?P<value>(?!pk[._]|django-insecure-)[^\s"'`]+)(?(env)["']?)(?!\S)
     """
 )
 # The words of a password, also with digits for letters (`P@ssw0rd`): they don't make the rest of it any harder to guess.
@@ -228,9 +229,18 @@ _SWITCH = re.compile(r"(?<=[a-z])(?=[A-Z\d])|(?<=[A-Z])(?=\d)|(?<=\d)(?=[A-Za-z]
 # A line that was generated isn't read for them: telling its code from its text can take quadratic time.
 _BACKTICKS = JAVASCRIPT | {".go"}
 _PLACEHOLDER = re.compile(
-    r"(?i)change[_-]?me|example|dummy|test|sample|placeholder|your|fake|redacted|xxx|\*{3}|\.{3}|[<>]|\$\{|\{\{|%\(|%s|^\$"
+    r"(?i)change[_-]?me|example|dummy|test|sample|placeholder|your|fake|redacted|xxx|\*{3}|\.{3}|[<>]|\$\{|\{\{|%\(|%(?:\d\$)?s|^\$"
     # Made to be committed: a value that SOPS, dotenvx or Jasypt has encrypted, and the name of a secret in AWS.
     r"|^enc(?:rypted)?[\[(:]|^arn:"
+    # A field that is filled in later: in a message (`Unexpected token: '{self.current}'`), a template, Ruby, PHP or Swift.
+    # Of `'{token['kind']}'` the value ends at the inner quote.
+    r"|^(?:#?\{|\\\()[$@]{0,2}[a-z_]++(?:(?:[?&]?\.|->)[a-z_]++\d{0,2}|\[[\w.:-]*\]|\([a-z_.]*\))*+(?:![rsa])?(?::\W{0,3}\d{0,3}\w?)?[})[]$"
+    # A text kept elsewhere, in Home Assistant's `strings.json`.
+    r"|^\[%key:[\w:]+%\]$"
+    # The pattern that a token has to match, and what's said when it doesn't.
+    r"|^\^?\[[^\]]+\](?:[+*]|\{[\d,]+\})\$?$|^invalid[_-][a-z_-]+$"
+    # The keys that Stripe, Mapbox and PostHog give out for a page to carry.
+    r"|^pk_live_|^pk\.eyJ|^phc_"
     # The address of an Ethereum token's contract.
     r"|^0x[\da-f]{40}$"
     # Keys for a developer's machine, the same for everybody: the first of the chain that Hardhat and Anvil run, and
@@ -256,14 +266,14 @@ _TEMPLATE_FILE = re.compile(r"\.(?:example|sample|template|tmpl|dist)(?:\.|$)")
 # Rust, whose tests live among the code, a stand-in for a server (`fake_camera.rs`). Elsewhere `fake_news.py` can be the
 # product, and a `test.py` is often a script or a command.
 _NEAR_TESTS = re.compile(r"(?i)(?:^|/)(?:e2e/|(?:\w+_)?tests\.py$|(?:(?:\w+_)?tests?|(?:fake|mock)_\w+|\w+_(?:fake|mock))\.rs$)")
-_CFG_TEST = re.compile(r"#\[cfg\((?:test\)\]|all\((?:[^()]*,\s*)?test\b)")
+_CFG_TEST = re.compile(r"#\[(?:cfg\((?:test\)\]|all\((?:[^()]*,\s*)?test\b)|(?:\w+::)*test\b)")
 _TESTS_MOD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+tests?\s*\{")
 
 
 def _rust_tests(file: FileDiff, lines: dict[int, str], whole: bool) -> set[int]:
     """The lines of a Rust file that are only built for its tests: the indented ones below `mod tests {`, where most of its
-    tests are, or below what `#[cfg(test)]` marks. Without the whole file, git's hunk header names the item that a hunk
-    starts in. That item can have ended above the hunk, so there too the next line that isn't indented ends it."""
+    tests are, or below what `#[cfg(test)]` or `#[test]` marks. Without the whole file, git's hunk header names the item that
+    a hunk starts in. That item can have ended above the hunk, so there too the next line that isn't indented ends it."""
     removed = {line.strip() for line in file.removed()}  # the header is from the old file
     parts = [lines.items()] if whole else [
         [(0, "" if hunk.header in removed else hunk.header), *((line.new, line.text) for line in hunk.lines if line.new is not None)]
@@ -296,6 +306,8 @@ def _secrets(path: str, number: int, text: str, lines: dict[int, str], test: boo
                 continue
             if near_tests and not _mixed(match.group("value")):
                 continue
+            if ext in SQL_HOSTS and _names_itself(match.group("name"), match.group("value")):
+                continue
             if _real_value(match.group("value")) and _fixed(match.group("value"), match.group("q"), path):
                 kind = f"a hard-coded {_secret_word(match.group('name'))}"
                 break
@@ -326,10 +338,10 @@ def _token_kind(text: str, in_test: bool = False) -> str | None:
 
 
 def _counts_up(token: str) -> bool:
-    """Whether most of a token is letters or digits in order (`ghp_abcdefghi...`). A provider's random ones aren't, so it
-    was typed for the test that it's in."""
+    """Whether most of a token is letters or digits in order, four or more at a time (`ghp_1234567890abcdef...`). A provider's
+    random ones aren't, so it was typed for the test that it's in."""
     runs = [len(list(run)) for _, run in itertools.groupby(enumerate(token), lambda at: ord(at[1]) - at[0])]
-    return sum(run for run in runs if run >= 9) * 2 > len(token)
+    return sum(run for run in runs if run >= 4) * 2 > len(token)
 
 
 def _private_key(number: int, text: str, lines: dict[int, str]) -> str | None:
@@ -341,10 +353,21 @@ def _private_key(number: int, text: str, lines: dict[int, str]) -> str | None:
     return "a private key" if _KEY_BODY.search(following) else None
 
 
+def _names_itself(name: str, value: str) -> bool:
+    """Whether the value for a token or an API key only says its name again, or is a setting's path that ends in it
+    (`"web.search.brave_api_key"` for `BRAVE_API_KEY`): in code it's what the key is looked up by. In a file of settings it
+    can be the token itself. So can a password, or a secret that signs things, anywhere, and then anyone can guess it."""
+    name, words = (re.sub(r"[_.]", "", text).lower() for text in (name, value))
+    return name.endswith(("token", "apikey", "accesskey")) and (
+        name.endswith(words) or "." in value and bool(_WORDY.fullmatch(value)) and words.endswith(name))
+
+
 def _real_value(value: str) -> bool:
     if _PLACEHOLDER.search(value) or _ENV_LOOKUP.search(value) or len(set(value)) < 5:
         return False
     if _WORDY.fullmatch(value.strip("_")) and len(value.strip("_")) < 20:
+        return False
+    if re.search(r"[^\W_]", value) and not re.search(r"[a-zA-Z0-9]", value):  # a translation, in another script
         return False
     return not (value.startswith(("/", "./", "../", "~/")) or "://" in value)
 

@@ -77,6 +77,15 @@ def test_moving_a_file_out_of_a_protected_folder_counts():
     '"client_secret": "9f8e7d6c5b4a3210"',
     "password: str = 'p4ssw0rdLong'",
     'login(password="s3cr3tPa55")',
+    'login(password="§$%&/()=?+")',
+    'CLICKUP_TOKEN = "pk_' + "61234567_K7QP2ZXW9MLR4TVBK7QP2ZXW9M" + '"',
+    'password = "[a-f]{8}!x9"',
+    'token = "invalid_9f8e' + '7d6c5b4a3210"',
+    'SESSION_COOKIE_SECRET_KEY = "session_cookie_secret_key"',
+    '"mysql-production-password": "mysql-production-password",',
+    'JWT_SECRET_KEY = "this_is_a_jwt_secret_key"',
+    'ACCESS_TOKEN = "a8f3k2l9.access_token"',
+    'login(password="Пароль2024")',
     'API_KEY = "a8f3k2l9q0w8e7r6"  # TODO: read it from the environment, with os.getenv',
     "client = Client(environment='production', access_token='a8f3k2l9q0w8e7r6')",
     'os.environ["API_KEY"] = "a8f3k2l9q0w8e7r6"',
@@ -104,6 +113,7 @@ def test_secrets_are_critical(line):
     ("a.ts", "login({ user, password: `9f8e7d6c5b4a3210` })"),
     ("a.ts", "log(`as ${login({ user, password: `9f8e7d6c5b4a3210` })}`)"),
     ("a.ts", "if (user) /`/.test(user) || login({ user, password: `9f8e7d6c5b4a3210` })"),
+    ("docker-compose.yml", 'SERVICE_INTERNAL_TOKEN: "service_internal_token"'),
 ])
 def test_a_secret_is_found_in_each_languages_own_declaration(path, line):
     assert "code/secret" in rules(run(diff(path, [line])))
@@ -117,6 +127,10 @@ def test_a_secret_is_found_in_each_languages_own_declaration(path, line):
     ("a.js", "const token = `${prefix}9f8e7d6c5b4a3210`;"),
     ("a.go", "secretAccessKey = `aws_secret_access_key`"),
     ("a.rs", 'const MODEL_PRIVATE_KEY: &str = "__pydantic_private__";'),
+    ("a.py", 'PASSWORD_RECOVERY_TOKEN = "password_recovery_token"'),
+    ("a.py", '"audio.stt.azure.api_key": "AUDIO_STT_AZURE_API_KEY",'),
+    ("a.py", '"BRAVE_SEARCH_API_KEY": "web.search.brave_search_api_key",'),
+    ("a.rs", 'Self::ProjectSecretApiKey => "project_secret_api_key",'),
 ])
 def test_a_name_or_a_bit_of_code_in_quotes_is_not_a_secret(path, line):
     assert "code/secret" not in rules(run(diff(path, [line])))
@@ -168,6 +182,17 @@ def test_docs_naming_the_private_key_format_are_not():
     "if password == 'hunter2hunter2':",
     'token_url = "https://example.org/oauth/token"',
     "tokenizer = 'bert-base-uncased-v2'",
+    'errors[CONF_ACCESS_TOKEN] = "invalid_access_token"',
+    'token = r"^[a-zA-Z0-9]{16,}$"',
+    'token = "[0-9a-f]{64}"',
+    # Keys for a page to carry.
+    'STRIPE_KEY_TOKEN = "pk_live_' + "k7Qp2ZxW9mLr4TvBk7Qp2ZxW9m" + '"',
+    'MAPBOX_TOKEN = "pk.' + "eyJ1Ijoia7Qp2ZxW9mLr4TvB" + '"',
+    'POSTHOG_API_KEY = "phc_' + "k7Qp2ZxW9mLr4TvBk7Qp2ZxW9m" + '"',
+    # A text on a page.
+    '"Password": "รหัสผ่าน",',
+    '"InvalidPassword": "密码长度必须大于%1$s个字符。",',
+    '"invalid_api_key": "[%key:common::config_flow::error::invalid_api_key%]",',
 ])
 def test_placeholders_and_lookups_are_not_secrets(line):
     assert "code/secret" not in rules(run(diff("app/config.py", [line])))
@@ -190,6 +215,17 @@ def test_placeholders_and_lookups_are_not_secrets(line):
     ("a.php", '$token = "{$user}:{$hash}";'),
     ("a.php", '$token = "Bearer:$userToken";'),
     ("a.kt", 'val token = "Bearer:$userToken"'),
+    # A message about a token.
+    ("a.py", "raise SyntaxError(f\"Unexpected token: '{self.current}'\")"),
+    ("a.py", "raise SyntaxError(f\"Unexpected token: '{self.tokens[0]!r}'\")"),
+    ("a.py", "raise SyntaxError(f\"Unexpected token: '{self.peek().value:>10}'\")"),
+    ("a.py", "raise SyntaxError(f\"Unexpected token: '{self.token['value']}'\")"),
+    ("a.rb", "raise \"Unexpected token: '#{tok.inspect}'\""),
+    ("a.rb", "raise \"Unexpected token: '#{@tokens[i]&.value}'\""),
+    ("a.rs", "panic!(\"unexpected token: '{token_kind}'\")"),
+    ("a.php", "throw new ParseError(\"Unexpected token: '{$this->token}'\");"),
+    ("a.swift", "fatalError(\"Unexpected token: '\\(token.kind)'\")"),
+    ("a.ts", "access_token: '{inputs.oauth.access_token}',"),  # a template's field
 ])
 def test_a_string_that_only_joins_variables_is_not_a_secret(path, line):
     assert "code/secret" not in rules(run(diff(path, [line])))
@@ -213,6 +249,9 @@ def test_a_string_that_only_joins_variables_is_not_a_secret(path, line):
     ("a.sh", 'TOKEN="u$USER:a8f3k2l9q0w8e7r6"'),
     ("a.swift", 'let token = "\\(user):a8f3k2l9q0w8e7r6"'),
     ("a.php", '$token = "{$user}:a8f3k2l9q0w8e7r6";'),
+    ("a.py", 'token = "{a8f3k2l9q0w8e7r6}"'),
+    ("a.py", 'password = "{Kq!vR#p' + 'LmZ-xW}"'),
+    ("a.py", "raise SyntaxError(f\"Unexpected token: 'a8f3k2l9q0w8e7r6'\")"),
 ])
 def test_a_password_that_only_looks_joined_or_is_next_to_a_variable_is_a_secret(path, line):
     only(run(diff(path, [line])), "code/secret")
@@ -400,6 +439,7 @@ def test_a_providers_token_is_a_secret_by_its_shape(kind, token):
     "from vision import hf_token_classification_pipeline_for_images",
     "- (void)hf_" + "setHomeHasOnboardedApplicationData;",
     "SLACK_REFRESH=xoxe-self-hosted-refresh",
+    'client = WebClient("xoxb-valid-token")',
     "hvs.convert_to_normalized_floats(image)",
     "hvs.ConvertToNormalizedFloats(image)",
     "hvs.convert_rgb2hsv_normalized_floats(image)",
@@ -2131,6 +2171,8 @@ def test_a_key_that_a_program_made_is_a_secret_in_a_rust_files_own_tests_too(val
     ("impl Client {", '#[cfg(any(test, feature = "demo"))]\n mod demo {', [43]),  # built for more than the tests
     ("impl Client {", "#[cfg(test)]\n use super::fake;", [43]),  # only one import is for the tests
     ("impl Client {", "#[cfg(test)]\n impl Client {", []),
+    ("impl Client {", "#[tokio::test(start_paused = true)]\n #[ignore]\n async fn signs_in() {", []),
+    ("impl Client {", "#[test_only::allow]\n fn sign_in() {", [43]),
     ("impl Client {", "#[cfg(all(unix, test))]\n mod checks {", []),
     ("impl Client {", "#[cfg(all(unix, not(test)))]\n mod live {", [43]),
     # The module can have ended just above the hunk, or in it.
@@ -2175,7 +2217,8 @@ def test_a_path_that_only_looks_like_a_test_is_read_in_full(path):
     assert secrets(path, ['password = "hunter22"']) == [1]
 
 
-@pytest.mark.parametrize("token", ["ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789", "AKIA" + "ABCDEFGHIJKLMNOP"])
+@pytest.mark.parametrize("token", ["ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789", "AKIA" + "ABCDEFGHIJKLMNOP",
+                                   "ghp_" + "1234567890abcdef1234567890abcdef1234", "AKIA" + "1234567890ABCDEF"])
 def test_a_token_typed_in_order_is_a_secret_only_outside_of_tests(token):
     line = [f'const value = "{token}"']
     assert secrets("jobs/run_test.go", line) == secrets("src/tests.rs", line) == [] and secrets("jobs/run.go", line) == [1]
