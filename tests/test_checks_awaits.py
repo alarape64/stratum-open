@@ -1,3 +1,4 @@
+import difflib
 import sys
 import time
 
@@ -86,6 +87,132 @@ class Repo:
         coro = self.pool.acquire()
         return coro
 """) == [(6, "`self.pool.acquire()` isn't awaited"), (7, "`self.pool.acquire()` isn't awaited")]
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("self.task = asyncio.create_task(coro)", []),
+    ("self.task = asyncio.get_running_loop().create_task(coro, name='poll')", []),
+    ("self.task = tg.create_task(coro=coro)", []),
+    ("hass.async_create_task(coro, 'poll')", []),
+    ("self.task = ensure_future(coro_or_future=coro)", []),
+    ("self.both = asyncio.gather(coro, self.other)", []),
+    ("print(coro)", [3]),
+    ("self.task = asyncio.create_task(self.run(coro))", [3]),
+    ("self.task = asyncio.create_task(self.run(), name=coro)", [3]),
+    ("self.both = asyncio.gather(*coro)", [3]),
+    ("asyncio.wait_for(coro, 5)", [3]),
+    ("self.stats().gather(coro)", [3]),
+    ("self.repo.recreate_task(coro)", [3]),
+])
+def test_a_name_a_task_is_made_of_is_awaited_by_it(line, expected):
+    assert [n for n, _ in flagged(f"""
+class Poller:
+    async def start(self, tg, hass):
+        coro = self.poll()
+        {line}
+
+    async def once(self):
+        return await self.poll()
+""")] == expected
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("return await (self.load() if fresh else self.cached())", []),
+    ("return await (self.kept if fresh else (self.other or self.load()))", []),
+    ("return await (fresh and self.load())", []),
+    ("asyncio.create_task(self.load() if fresh else self.cached())", []),
+    ("coro = self.load() if fresh else self.cached(); return await coro", []),
+    ("coro = self.load() if fresh else self.cached(); return await asyncio.wait_for(coro, 5)", []),
+    ("return self.load() if fresh else None", [3]),
+    ("return await (self.kept if self.load() else self.other)", [3]),
+    ("return await (self.load() and self.other)", [3]),
+    ("return await (self.load() or self.other)", [3]),
+    ("return await self.save(self.load() if fresh else None)", [3]),
+    ("rows = self.load() if fresh else []; return rows", [3]),
+    ("rows = self.load() if fresh else []; await self.save(rows)", [3]),
+])
+def test_a_call_in_a_conditional_is_awaited_when_the_whole_is(line, expected):
+    assert [n for n, _ in flagged(f"""
+class Store:
+    async def get(self, fresh):
+        {line}
+
+    async def both(self):
+        return await self.load(), await self.cached()
+""")] == expected
+
+
+@pytest.mark.parametrize("lines,expected", [
+    (["jobs = {n: self.load(n) for n in names}", "return dict(zip(jobs, await asyncio.gather(*jobs.values())))"], []),
+    (["return await asyncio.gather(*{self.load(n) for n in names})"], []),
+    (["for job in asyncio.as_completed({self.load(n) for n in names}):", "    print(await job)"], []),
+    (["jobs = {n: self.load(n) for n in names}", "return {n: await job for n, job in jobs.items()}"], []),
+    (["jobs = [self.load(n) if n else self.other() for n in names]", "return await asyncio.gather(*jobs)"], []),
+    (["for n in names:", "    job = self.load(n)", "    self.jobs.append(job)", "await asyncio.gather(*self.jobs)"], []),
+    (["jobs = {}", "for n in names:", "    jobs[n] = self.load(n)", "await asyncio.gather(*jobs.values())"], []),
+    (["rows = {n: self.load(n) for n in names}", "return rows"], [3]),
+    (["return {self.load(n) for n in names}"], [3]),
+    (["rows = {n: self.load(n) for n in names}", "for row in rows.values():", "    print(row)"], [3]),
+    (["rows = [self.load(n) if n else None for n in names]", "await self.save(rows)"], [3]),
+    (["for n in names:", "    row = self.load(n)", "    self.rows.append(row)", "await asyncio.gather(*self.jobs)"], [4]),
+    (["rows = {}", "for n in names:", "    rows[n] = self.load(n)", "await self.save(rows)"], [5]),
+    (["jobs = self.load(1)", "await asyncio.gather(*jobs)"], [3]),
+    # The keys are what's run here, and `wait` takes no coroutines since Python 3.11.
+    (["jobs = {n: self.load(n) for n in names}", "return await asyncio.gather(*jobs)"], [3]),
+    (["return await asyncio.gather(*{n: self.load(n) for n in names})"], [3]),
+    (["names[0] = {n: self.load(n) for n in names}", "return await asyncio.gather(*names[1].values())"], [3]),
+    (["jobs = {self.load(n): n for n in names}", "return await asyncio.gather(*jobs.values())"], [3]),
+    (["return await asyncio.wait({self.load(n) for n in names})"], [3]),
+])
+def test_a_collection_that_is_run_awaits_the_calls_in_it(lines, expected):
+    body = "\n        ".join(lines)
+    assert [n for n, _ in flagged(f"""
+class Store:
+    async def all(self, names):
+        {body}
+
+    async def get(self, n):
+        return await self.load(n)
+""")] == expected
+
+
+def test_a_task_started_in_the_background_needs_no_await():
+    """It runs either way. A task that's kept is another matter: its name may be used as the result."""
+    assert flagged("""
+async def run(hass):
+    await hass.async_create_task(load())
+    hass.async_create_task(load())
+    rows = hass.async_create_task(load())
+    hass.async_add_executor_job(read)
+    await hass.async_add_executor_job(read)
+    return rows
+""") == [(4, "`hass.async_create_task()` isn't awaited"), (5, "`hass.async_add_executor_job()` isn't awaited")]
+    # A to-do app's own `create_task` can be a coroutine itself.
+    assert flagged("""
+async def run(asyncio, repo):
+    await asyncio.create_task(load())
+    asyncio.create_task(load())
+    await repo.create_task(load())
+    repo.create_task(load())
+""") == [(5, "`repo.create_task()` isn't awaited")]
+
+
+@pytest.mark.parametrize("lines,expected", [
+    (["if inspect.iscoroutinefunction(h):", "    return await h(1)", "else:", "    return h(1)"], []),
+    (["if iscoroutinefunction(h):", "    return await h(1)", "return h(1)"], []),
+    (["return await h(1) if is_async_callable(h) else h(1)"], []),
+    (["if not asyncio.iscoroutinefunction(h) and self.ready:", "    return h(1)", "return await h(1)"], []),
+    (["if iscoroutinefunction(h) or iscoroutinefunction(h.__call__):", "    return await h(1)", "with self.lock:", "    return h(1)"], []),
+    (["if iscoroutinefunction(h):", "    return h(1)", "return await h(1)"], [4]),
+    (["if iscoroutinefunction(h) and self.ready:", "    return await h(1)", "return h(1)"], [5]),
+    (["if iscoroutinefunction(self.g):", "    await h(1)", "else:", "    h(1)"], [6]),
+    (["if iscoroutinefunction(h):", "    await h(1)", "h(1)"], [5]),
+    (["if iscoroutinefunction(h):", "    await h(1)", "else:", "    h = sync_to_async(h)", "    h(1)"], [7]),
+    (["if self.ready:", "    return await h(1)", "return h(1)"], [5]),
+    (["if iscoroutinefunction(h.run):", "    await h.run(1)", "else:", "    h = h.inner", "    h.run(1)"], [7]),
+])
+def test_a_function_that_was_found_not_to_be_a_coroutine_function_needs_no_await(lines, expected):
+    assert [n for n, _ in flagged("class Hooks:\n    async def call(self, h):\n        " + "\n        ".join(lines))] == expected
 
 
 def test_async_for_steps_through_an_async_generator():
@@ -245,6 +372,7 @@ def test_a_chain_of_calls_is_awaited_by_its_last_one(old, new, called):
 @pytest.mark.parametrize("new,expected", [
     (["x = await s.store(w).get(y)"], []),
     (["x = await asyncio.gather(s.store(w).get(y), s.store(y).get(w))"], []),
+    (["jobs = [s.store(w).get(y) for y in ys]", "await asyncio.gather(*jobs)"], []),
     (["x = s.store(w).get(y)", "return await x"], []),
     # What takes it may need the value: that a removed line awaited it is all there is to go by.
     (["rows = dict(s.store(w).get(y))"], [2]),
@@ -299,6 +427,188 @@ def test_thousands_of_removed_awaits_are_read_quickly(old):
     started = time.monotonic()
     assert [f.line_start for f in awaits.check(files, {"app.py": "async def run(self):\n    s.store1(w)\n"})] == [2]
     assert time.monotonic() - started < 20  # about 1 s; reading each of them to the end takes minutes
+
+
+def test_a_call_after_thousands_of_branches_is_read_quickly():
+    branches = [f"    elif iscoroutinefunction(f{i}): f{i}()" for i in range(2_000)]
+    text = "\n".join(["async def run(self):", "    if w: await s.store(w)", *branches, "    s.store(w)"]) + "\n"
+    started = time.monotonic()
+    assert [n for n, _ in flagged(text)] == [2003]
+    assert time.monotonic() - started < 5  # about 0.1 s; walking what's below each of them takes 10 s
+
+
+def changed(files):
+    """The lines flagged by a diff of whole files, each given as its (old, new) text."""
+    diff, contents = "", {}
+    for path, (old, new) in files.items():
+        body = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{path}", f"b/{path}"))
+        diff, contents[path] = f"{diff}diff --git a/{path} b/{path}\n{body}", new
+    return [f.line_start for f in awaits.check(parse_diff(diff), contents)]
+
+
+LOAD = ("class Store:\n    async def load(self, key=None):\n        {}\n", "    async def run(self):\n        rows = await self.load()\n        return rows\n")
+
+
+@pytest.mark.parametrize("old,new,flagged", [
+    ("return self.db.rows()", "return self.db.rows()", False),
+    ("rows = parse(self.path)\n        return rows", "rows = parse(self.path)\n        return rows", False),
+    ("return key or [await self.one()]", "return key or [self.one()]", True),
+    ("return key", "return key", False),
+    ("return [await self.one()]", "return [self.one()]", False),
+    ("return await self.fetch()", "yield self.fetch()", False),
+    ("return await self.make()", "def get():\n            return self.fetch()\n        return get", False),
+    ("await self.one()", "self.one()", False),
+    ("return await self.other()", "rows = self.other() if self.ok else None\n        return rows", False),
+    # What it returns may be something to await: a coroutine, or a call that wasn't there.
+    ("return await self.fetch()", "return self.fetch()", True),
+    ("return self.fetch()", "return self.fetch()", True),
+    ("return await self.db.rows()", "return self.db.rows()", True),
+    ("task = self.db.rows()\n        return await task", "task = self.db.rows()\n        return task", True),
+    ("task = self.db.rows()\n        task = await wait_for(task, 5)\n        return task", "task = self.db.rows()\n        return task", True),
+    ("self.kept = await self.fetch()\n        return self.kept", "self.kept = self.fetch()\n        return self.kept", True),
+    ("return self.db.rows()", "return self.db.all()", True),
+    ("rows = await self.fetch()\n        first = rows\n        return first[0]", "rows = self.fetch()\n        first = rows\n        return first[0]", True),
+    ("get = self.rows\n        return get()", "get = lambda: self.fetch()\n        return get()", True),
+    ("raise NotImplementedError", "raise NotImplementedError", True),
+    ("rows = parse(self.path)\n        await sleep(1)\n        return rows", "rows = parse(self.path)\n        return rows", True),
+    ("rows = [await self.fetch()]\n        return rows[0]", "rows = [self.fetch()]\n        return rows[0]", True),
+    ("key = await wait_for(key, 5)\n        return key", "return key", True),
+    ("return parse(\n            await self.fetch())", "return parse(\n            self.fetch())", True),
+    ("return await self.same(await self.fetch())", "return self.same(self.fetch())", True),
+    ("rows = await self.fetch()\n        return await self.same(rows)", "rows = self.fetch()\n        return self.same(rows)", True),
+    ("n = [key]\n        return await self.same(n)", "n = [key]\n        return self.same(n)", False),
+])
+def test_a_method_the_pr_makes_a_plain_one_needs_no_await(old, new, flagged):
+    rest = ("\n    async def fetch(self):\n        return 1\n\n    def other(self):\n        return 2\n\n    def one(self):\n        self.n = 1\n\n"
+            "    def same(self, rows):\n        return rows\n\n")
+    before, after = LOAD[0].format(old) + rest + LOAD[1], LOAD[0].format(new) + rest + LOAD[1]
+    after = after.replace("async def load", "def load").replace("await self.load()", "self.load()")
+    assert changed({"app.py": (before, after)}) == ([after[:after.index("= self.load()")].count("\n") + 1] if flagged else [])
+
+
+@pytest.mark.parametrize("extra", [
+    "    async def again(self):\n        return await self.load()\n",
+    "\nclass Sub(Store):\n    async def load(self):\n        return 2\n",
+    "\nclass Mid(Store):\n    pass\n\nclass Low(Mid):\n    async def load(self):\n        return 2\n",
+    "    def swap(self, load):\n        self.load = load\n",
+    "\ndef swap(store, load):\n    store.load = load\n",
+    "    async def raw(self):\n        return await self.db.rows()\n",
+    "    if WINDOWS:\n        async def load(self):\n            return 2\n",
+])
+def test_a_plain_method_that_may_still_be_awaited_needs_one(extra):
+    before = LOAD[0].format("return self.db.rows()") + "\n" + LOAD[1] + extra
+    after = before.replace("class Store:\n    async def", "class Store:\n    def").replace("rows = await", "rows =")
+    assert changed({"app.py": (before, after)}) == [6]
+
+
+@pytest.mark.parametrize("returned,extra", [
+    ("self.db.rows()", "    def open(self):\n        self.db = {}\n"),
+    ("self.kept['a']", "    def open(self):\n        self.kept['a'] = {}\n"),
+    ("self.kept", "    @property\n    def kept(self):\n        return {}\n"),
+    ("CLIENT.rows()", "\nCLIENT = {}\n"),
+])
+def test_a_plain_method_gives_something_else_when_a_name_in_it_does(returned, extra):
+    before = LOAD[0].format(f"return {returned}") + "\n" + LOAD[1] + extra
+    after = before.replace("async def load", "def load").replace("rows = await", "rows =")
+    assert changed({"app.py": (before.format("db()"), after.format("db()"))}) == []
+    assert changed({"app.py": (before.format("db()"), after.format("adb()"))}) == [6]
+
+
+def test_a_plain_method_that_passes_on_a_coroutine_needs_an_await():
+    """`parsed` gives what it gave, but not when it's given something else."""
+    before = LOAD[0].format("rows = await self.fetch()\n        return await self.parsed(rows)") + """
+    async def fetch(self):
+        return 1
+
+    async def parsed(self, rows):
+        return parse(rows)
+
+""" + LOAD[1]
+    after = before.replace("async def load", "def load").replace("async def parsed", "def parsed").replace("await ", "")
+    assert changed({"app.py": (before, after)}) == [13]
+
+
+def test_a_plain_method_given_something_to_await_needs_a_look():
+    """`self.load(self.fetch())`: its own `await` is gone too."""
+    before = LOAD[0].format("return [key]") + "\n    async def fetch(self):\n        return 1\n\n" + LOAD[1].replace("load()", "load({})")
+    after = before.replace("async def load", "def load").replace("rows = await", "rows =")
+    for old, new, expected in (("await self.fetch()", "self.fetch()", [9]), ("await db.rows()", "db.rows()", [9]),
+                               ("await self.fetch()", "await self.fetch()", []), ("len(db)", "len(db)", [])):
+        assert changed({"app.py": (before.format(old), after.format(new))}) == expected
+
+
+def test_a_plain_method_says_nothing_about_another_class_or_a_decorated_one():
+    before = LOAD[0].format("return self.db.rows()") + "\n" + LOAD[1]
+    for other, line in ((before.replace("Store", "Other"), 14), ("", 0)):
+        after = before.replace("async def load", "def load").replace("await self.load()", "self.load()")
+        assert changed({"app.py": (before + "\n" + other, after + "\n" + other.replace("await self", "self"))}) == ([line] if line else [])
+    wrapped = before.replace("    async def load", "    @retried\n    async def load")
+    assert changed({"app.py": (wrapped, wrapped.replace("async def load", "def load").replace("await self.load()", "self.load()"))}) == [7]
+
+
+FUNCTION = "{}async def load(n):\n    return rows(n)\n"
+CALLER = "{}\nasync def run(n{}):\n    return await load(n)\n"
+
+
+@pytest.mark.parametrize("importing,files,flagged", [
+    ("", {}, False),
+    ("from db.store import load\n", {"src/db/store.py": ""}, False),
+    ("from .db.store import load\n", {"src/db/store.py": ""}, False),
+    ("from ..db import load\n", {"db/__init__.py": ""}, False),
+    ("from db.store import load\n", {"src/db/other.py": ""}, True),
+    ("from db.store import load\n", {"lib/db/store.py": ""}, True),
+    ("from db.store import load\n", {"src/db/store.py": "", "db/store.py": ""}, True),
+    ("from db.store import load\n", {"src/db/store.py": "@cached\n"}, True),
+])
+def test_a_function_the_pr_makes_a_plain_one_needs_no_await(importing, files, flagged):
+    """In the same file, or in another one of the PR that it's imported from."""
+    def sync(text):
+        return text.replace("async def load", "def load").replace("await ", "")
+    own = CALLER.format(importing or FUNCTION.format(""), "")
+    texts = {"src/app.py": own, **{path: FUNCTION.format(head) for path, head in files.items()}}
+    assert changed({path: (text, sync(text)) for path, text in texts.items()}) == ([4] if flagged else [])
+
+
+@pytest.mark.parametrize("parameter,extra", [(", load", ""), ("", "\ndef swap(other):\n    global load\n    load = other\n")])
+def test_a_name_that_may_be_something_else_isnt_the_function(parameter, extra):
+    before = CALLER.format(FUNCTION.format(""), parameter) + extra
+    assert changed({"app.py": (before, before.replace("async def load", "def load").replace("await ", ""))}) == [5]
+
+
+def test_a_function_that_was_a_plain_one_already_still_needs_its_await():
+    before = FUNCTION.format("").replace("async ", "") + CALLER.format("", "")
+    assert changed({"app.py": (before, before.replace("await ", ""))}) == [5]
+    # Each returns what the next gives: too many to follow.
+    chain = "".join(f"def load{n}():\n    return load{n + 1}()\n" for n in range(3000))
+    before = chain + "def load3000():\n    return 1\nasync def run():\n    await load0()\n"
+    assert changed({"app.py": (before, before.replace("await ", ""))}) == [6004]
+
+
+def test_a_method_that_passes_on_what_may_be_async_now_needs_its_await():
+    before = LOAD[0].format("return self.db.rows()") + "\n" + LOAD[1]
+    after = before.replace("class Store:\n    async def", "class Store:\n    def").replace("rows = await", "rows =")
+    database = "class Db:\n    {}def rows(self):\n        return 1\n"
+    assert changed({"app.py": (before, after), "db.py": (database.format(""), database.format("async "))}) == [6]
+    # `load` was a plain method here: the async one that's gone was another class's.
+    gone = "class Gone:\n    async def load(self):\n        return 1\n\n"
+    before = gone + before.replace("async def load(self", "def load(self")
+    assert changed({"app.py": (before, before[len(gone):].replace("key=None", "key=0").replace("rows = await", "rows ="))}) == [6]
+
+
+def test_a_plain_function_inside_another_isnt_the_one_awaited_elsewhere():
+    def text(value):
+        return f"""
+async def one():
+    async def add():
+        await sleep(1)
+    await add()
+
+async def two():
+    def add():
+        {value}
+    add()
+"""
+    assert flagged(text("rows.append(1)")) == [] and [n for n, _ in flagged(text("return sleep(1)"))] == [9]
 
 
 def test_unparseable_files_and_other_languages_are_skipped():
@@ -408,6 +718,27 @@ def test_without_the_full_text_a_call_handed_on_or_collected_is_left_alone():
         assert awaits.check(diff(added)) == [], added
     for added in ("job()", "result = job()", "return job()"):
         assert [f.line_start for f in awaits.check(diff(added))] == [10], added
+
+
+@pytest.mark.parametrize("before,call,after,flagged", [
+    (["a, b = await asyncio.gather("], "job(),", "    other(),", False),
+    (["a, b = await asyncio.gather(", "    other(),", ""], "job(", "    1))", False),
+    (["await wait_for("], "job(), timeout=30", ")", False),
+    (["task = tg.create_task("], "coro=job()", ")", False),
+    (["await asyncio.gather(*("], "job(n)", "for n in range(5)))", False),
+    (["await asyncio.gather(", "  *["], "job(n)", "  for n in range(5)])", False),
+    # Not run by what it's in, or not itself.
+    (["log("], "job(),", ")", True),
+    (["rows = await ("], "job()", ").all()", True),
+    (["self.gather("], "job()", ")", True),
+    (["await asyncio.gather("], "job().rows,", ")", True),
+    (["await asyncio.gather("], "job() or other(),", ")", True),
+    (["await asyncio.gather(", "    a)", "if a:"], "job()", "return a", True),
+])
+def test_without_the_full_text_an_argument_on_its_own_line_can_be_run(before, call, after, flagged):
+    new = [*before, f"    {call}", after]
+    files = edited(["    await job()"], [f"    {line}" for line in new])
+    assert [f.line_start for f in awaits.check(files)] == ([len(before) + 2] if flagged else [])
 
 
 def sync_flagged(text):
