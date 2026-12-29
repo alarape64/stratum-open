@@ -114,6 +114,21 @@ def test_secrets_are_critical(line):
     ("a.ts", "log(`as ${login({ user, password: `9f8e7d6c5b4a3210` })}`)"),
     ("a.ts", "if (user) /`/.test(user) || login({ user, password: `9f8e7d6c5b4a3210` })"),
     ("docker-compose.yml", 'SERVICE_INTERNAL_TOKEN: "service_internal_token"'),
+    ("config/services.php", "'password' => 'string|9f8e7d6c5b4a3210',"),
+    ("a.py", 'registry_token = "npm:9f8e7d6c5b4a3210"'),
+    ("application.yml", 'password: "file:9f8e7d6c5b4a3210"'),
+    ("a.ts", "const password = local ? 'password' : '9f8e7d6c5b4a3210';"),
+    ("docker-compose.yml", 'internal_password: "THE_INTERNAL_SERVICE_PASSWORD"'),
+    ("a.ts", "const secret = 'k7qp2zxw9mlr4/bk7qp2zxw9mlr4';"),
+    ("a.ts", "const password = 'correct-horse/battery-staple';"),
+    ("a.vue", '<user-form password="9f8e7d6c5b4a3210" />'),
+    ("a.vue", "login({ user, password: '9f8e7d6c5b4a3210' })"),
+    ("a.py", 'password = "默认密码：9f8e7d6c5b4a3210。"'),
+    ("a.vue", "password: '9f8e7d6c5b4a3210', roles: ["),
+    ("a.vue", '<user-form :password="9f8e7d6c5b4a3210" />'),
+    ("a.py", 'JWT_SECRET_KEY = "THIS_IS_A_JWT_SECRET_KEY"'),
+    ("a.ts", "const jwtSecretKey = 'THIS_IS_A_JWT_SECRET_KEY';"),
+    ("a.ts", "const password = 'CORRECT_HORSE_BATTERY_STAPLE';"),
 ])
 def test_a_secret_is_found_in_each_languages_own_declaration(path, line):
     assert "code/secret" in rules(run(diff(path, [line])))
@@ -131,6 +146,35 @@ def test_a_secret_is_found_in_each_languages_own_declaration(path, line):
     ("a.py", '"audio.stt.azure.api_key": "AUDIO_STT_AZURE_API_KEY",'),
     ("a.py", '"BRAVE_SEARCH_API_KEY": "web.search.brave_search_api_key",'),
     ("a.rs", 'Self::ProjectSecretApiKey => "project_secret_api_key",'),
+    # What Laravel checks the field for.
+    ("app/Http/Requests/LoginRequest.php", "'password' => 'required|min:8',"),
+    ("app/Http/Requests/LoginRequest.php", "'password' => 'sometimes|nullable|confirmed',"),
+    ("app/Http/Requests/LoginRequest.php", "'password' => 'required_with:email|string|min:6|max:100',"),
+    ("app/Http/Requests/LoginRequest.php", "'api_token' => 'nullable|exists:users',"),
+    # What Vue and Angular give an attribute is code.
+    ("a.vue", '<user-form :password="registrationForm.password" />'),
+    ("a.vue", ':has-stored-client-secret="savedOAuthSettings.hasClientSecret"'),
+    ("a.vue", '<user-form v-model:token="session.tokens[0]" />'),
+    ("a.component.html", '<user-form [password]="registerForm.value.password"></user-form>'),
+    # One of two names.
+    ("a.tsx", "<code>{secretKey ? 'SUPABASE_SECRET_KEY' : 'SUPABASE_SERVICE_ROLE_KEY'}</code>"),
+    # The name of the environment variable it's in.
+    ("a.go", 'const certificatePassword = "AZURE_CLIENT_CERTIFICATE_PASSWORD"'),
+    ("a.ts", "'sasl.password': 'KAFKA_WAREHOUSE_PRODUCER_SASL_PASSWORD',"),
+    ("a.ts", "clientSecret: '__PROVIDER_GOOGLE_ADS_APP_CLIENT_SECRET',"),
+    # A page's address.
+    ("a.ts", "GUEST_TOKEN: 'api/v1/security/guest_token/',"),
+    ("a.ts", "resetPassword: 'auth/reset-password/:token',"),
+    # Where the secret is kept, and OAuth's name for a kind of token.
+    ("application.yml", 'private-key: "classpath:client.key"'),
+    ("application.yml", 'password: "file:/run/secrets/db-1"'),
+    ("a.go", 'const IDToken = "urn:ietf:params:oauth:token-type:id_token"'),
+    # A package that is about tokens, with its version.
+    ("package.json", '"jsonwebtoken": "catalog:",'),
+    ("package.json", '"jsonwebtoken": "workspace:^",'),
+    ("package.json", '"jsonwebtoken": "^10.12.13",'),
+    ("package.json", '"jsonwebtoken": "npm:@acme/jsonwebtoken@^9.0.2",'),
+    ("package.json", '"jsonwebtoken": "9.0.2-beta.1",'),
 ])
 def test_a_name_or_a_bit_of_code_in_quotes_is_not_a_secret(path, line):
     assert "code/secret" not in rules(run(diff(path, [line])))
@@ -192,6 +236,8 @@ def test_docs_naming_the_private_key_format_are_not():
     # A text on a page.
     '"Password": "รหัสผ่าน",',
     '"InvalidPassword": "密码长度必须大于%1$s个字符。",',
+    '"PASSWORD": "密码长度在8到128之间且需包含至少一个大写字符，一个小写字符和一个数字。",',
+    '"Enter Yacy Password": "Yacyパスワードを入力してください。",',
     '"invalid_api_key": "[%key:common::config_flow::error::invalid_api_key%]",',
 ])
 def test_placeholders_and_lookups_are_not_secrets(line):
@@ -883,7 +929,17 @@ def test_a_secret_in_a_docstring_is_still_found():
     ("db.py", 'cur.execute(f"SELECT {", ".join(names)} FROM users WHERE id = 1")'),
     ("db.ts", "name = name.replace(/'/g, ''); db.query(`SELECT * FROM users WHERE name = '${name}'`)"),
     ("Db.kt", 'db.rawQuery("SELECT * FROM users WHERE id = $id", null)'),
+    ("db.go", 'db.Query(fmt.Sprintf("SELECT id FROM users WHERE name = %q LIMIT %d", name, limit))'),
+    ("db.go", 'db.Query(fmt.Sprintf("SELECT id FROM users WHERE id > %d", id) + " AND name = " + name)'),
     ("Db.kt", 'db.rawQuery("""SELECT * FROM $TABLE WHERE id = $id""", null)'),
+    ("Db.java", 'db.query("SELECT * FROM " + TABLE_NAME + " WHERE id = " + id);'),
+    ("Db.java", 'db.query("SELECT * FROM " + TABLE_NAME + \'"\' + id);'),
+    ("Db.java", 'db.query("SELECT * FROM " + TABLES.get(name) + " WHERE id = 1");'),
+    ("Db.java", 'db.query("SELECT * FROM " + TABLE_NAME +'),  # more on the next line
+    ("Db.java", 'String query = "SELECT * FROM " + TABLE_NAME + " WHERE id = ";'),
+    ("Db.java", """String.format("SELECT * FROM " + TABLE_NAME + " WHERE name = '%s'", name);"""),
+    ("Db.java", 'query.append("SELECT * FROM " + TABLE_NAME + " WHERE id = ").append(id);'),
+    ("Db.kt", 'db.rawQuery("SELECT * FROM " + TABLE_NAME + " WHERE id = $id", null)'),
     # SQL in what a string fills in, and quotes there in SQL.
     ("db.py", """print(f"{cur.execute(f'SELECT * FROM users WHERE id = {user_id}')}")"""),
     ("db.ts", "log(`${await db.query(`SELECT * FROM users WHERE id = ${id}`)}`)"),
@@ -938,7 +994,15 @@ def test_a_sql_tag_from_a_driver_is_trusted():
     ("Db.kt", 'db.rawQuery("SELECT * FROM $TABLE_NAME WHERE id = ?", arrayOf(id))'),
     ("Db.kt", 'client.sql("SELECT * FROM users WHERE id = $1 AND name = \\$name")'),
     ("Db.java", 'client.sql("SELECT * FROM users WHERE id = $id")'),
+    ("Db.java", 'db.query("SELECT * FROM " + TABLE_NAME + " WHERE id = ?");'),
+    ("Db.java", 'db.query("DELETE FROM \\"" + Tables.V2.USERS + \'"\' + " WHERE id = ?");'),
+    ("Db.kt", 'db.rawQuery("SELECT * FROM " + TABLE_NAME + " WHERE id = ?", null)'),
+    ("Db.java", '"SELECT * FROM " + Tables.USERS + ".NAMES WHERE NAME=?")) {'),
     ("db.go", 'db.Query("SELECT * FROM users WHERE id = $1", id)'),
+    # A number can't hold a quote.
+    ("db.go", 'db.Query(fmt.Sprintf("SELECT id FROM users LIMIT %d OFFSET %d", limit, offset))'),
+    ("Db.java", 'db.query(String.format("SELECT id FROM users LIMIT %d", limit));'),
+    ("db.go", 'text += fmt.Sprintf("To force it, run UPDATE version SET version = %d", version)'),
     # The value goes into the text around the query, not into it.
     ("db.py", """print(f"{cur.execute('SELECT * FROM users WHERE id = 1')}")"""),
     ("db.ts", "log(`${await db.query(`SELECT * FROM users WHERE id = 1`)}`)"),
@@ -1891,6 +1955,14 @@ def test_joiners_inside_emoji_and_scripts_are_fine():
     assert "unicode/hidden" not in rules(run(diff("i18n/fa.json", [f'"family": "{family}", "want": "{persian}"'])))
 
 
+def test_a_joiner_at_the_end_of_a_word_is_fine_in_the_scripts_that_use_it():
+    persian, malayalam, kannada = "\u067e\u0627\u06cc\u06af\u0627\u0647\u200c \u062f\u0627\u062f\u0647", "\u0d05\u0d35\u0d28\u0d4d\u200d ", "\u0cab\u0cc8\u0cb2\u0ccd\u200c\""
+    assert agents.hidden_characters(persian + malayalam + kannada) == []
+    assert agents.hidden_characters("\u0627\u200b a\u200c \u0627\u200c\u200c ") == ["\u200b", "\u200c", "\u200c", "\u200c"]
+    for line in ("const \u06a9\u0644\u06cc\u062f\u200c = 1;", "if (\u06a9\u0644\u06cc\u062f\u200c) {", "\u0663\u200d"):
+        assert len(agents.hidden_characters(line)) == 1
+
+
 def test_variation_selectors_that_spell_something_are_counted():
     hidden = "".join(chr(0xE0100 + byte - 16) for byte in b"require('child_process')")
     finding = only(run(diff("src/a.js", [f"const p = `{hidden}`;"])), "unicode/hidden")
@@ -1917,6 +1989,12 @@ def test_a_bom_only_counts_away_from_the_start():
 def test_many_hidden_lines_are_summarised():
     findings = agents.check_hidden_unicode(parse_diff(diff("a.txt", [f"line {i}\u200b" for i in range(10)])))
     assert len(findings) == 3 and "7 more added lines" in findings[-1].detail
+
+
+def test_the_flags_of_england_scotland_and_wales_are_fine():
+    flags = ["\U0001f3f4" + "".join(chr(0xE0000 + ord(c)) for c in name) + "\U000e007f" for name in ("gbeng", "gbsct", "gbwls")]
+    assert agents.hidden_characters(" ".join(flags)) == []
+    assert agents.hidden_characters(flags[0] + "\U000e0061") == ["\U000e0061"]
 
 
 def test_plain_text_has_no_hidden_characters():

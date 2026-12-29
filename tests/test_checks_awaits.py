@@ -32,6 +32,11 @@ async def fetch_both(client):
 """) == [(5, "`client.get()` isn't awaited")]
 
 
+def test_a_file_that_python_warns_about_puts_nothing_in_the_log(recwarn):
+    assert flagged('import re\n\nasync def load():\n    return re.compile("\\d")\n') == []
+    assert not recwarn.list
+
+
 def test_awaited_handed_on_or_collected_calls_are_fine():
     assert flagged("""
 import asyncio
@@ -195,6 +200,29 @@ async def run(asyncio, repo):
     await repo.create_task(load())
     repo.create_task(load())
 """) == [(5, "`repo.create_task()` isn't awaited")]
+
+
+@pytest.mark.parametrize("lines,expected", [
+    (["task = asyncio.create_task(load())", "tasks.add(task)", "task.add_done_callback(tasks.discard)"], []),
+    (["task = asyncio.create_task(load())", "yield", "task.cancel()"], []),
+    (["one = asyncio.create_task(load())", "await asyncio.wait({one})"], []),
+    (["task = asyncio.create_task(load())", "tasks[task] = 1"], []),
+    (["self.task = asyncio.create_task(load())"], []),
+    (["tasks[key] = asyncio.create_task(load())"], []),
+    (["asyncio.create_task(load()).add_done_callback(log)"], []),
+    (["await asyncio.wait({asyncio.create_task(load(n)): n for n in names})"], []),
+    (["rows = asyncio.create_task(load())", "return len(rows)"], [4]),
+    (["return asyncio.create_task(load())"], [4]),
+    (["pending = {asyncio.create_task(load(n)) for n in names}", "await asyncio.wait(pending)"], []),
+    (["self.rows = asyncio.create_task(load())", "return len(self.rows)"], [4]),
+    (["row = asyncio.create_task(load())", "tasks.append(row.id)"], [4]),
+    (["key = asyncio.create_task(load())", "return names[key]"], [4]),
+    (["return asyncio.create_task(load()).rows"], [4]),
+    (["rows = {n: asyncio.create_task(load(n)) for n in names}", "return rows"], [4]),
+])
+def test_a_task_that_is_kept_as_one_needs_no_await(lines, expected):
+    body = "".join(f"    {line}\n" for line in lines)
+    assert [line for line, _ in flagged(f"async def run(self, tasks, names):\n    await asyncio.create_task(load())\n\n{body}")] == expected
 
 
 @pytest.mark.parametrize("lines,expected", [

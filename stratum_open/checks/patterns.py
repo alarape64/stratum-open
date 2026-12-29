@@ -235,10 +235,16 @@ _PLACEHOLDER = re.compile(
     # A field that is filled in later: in a message (`Unexpected token: '{self.current}'`), a template, Ruby, PHP or Swift.
     # Of `'{token['kind']}'` the value ends at the inner quote.
     r"|^(?:#?\{|\\\()[$@]{0,2}[a-z_]++(?:(?:[?&]?\.|->)[a-z_]++\d{0,2}|\[[\w.:-]*\]|\([a-z_.]*\))*+(?:![rsa])?(?::\W{0,3}\d{0,3}\w?)?[})[]$"
-    # A text kept elsewhere, in Home Assistant's `strings.json`.
-    r"|^\[%key:[\w:]+%\]$"
+    # A text kept elsewhere, in Home Assistant's `strings.json`, and a sentence in Chinese or Japanese.
+    r"|^\[%key:[\w:]+%\]$|^(?!.*[!-~]{6})[^。，、！？]*[。，、！？]"
     # The pattern that a token has to match, and what's said when it doesn't.
     r"|^\^?\[[^\]]+\](?:[+*]|\{[\d,]+\})\$?$|^invalid[_-][a-z_-]+$"
+    # The version of a package, whose name can end in `token` (`jsonwebtoken`).
+    r"|^(?:catalog:[a-z-]*|workspace:[\^~*]|(?:workspace:|npm:[\w@/.-]+@)?[\^~]?\d{1,3}\.\d{1,3}\.\d+(?:-[a-z]+\.\d+)?)$"
+    # A file that has the secret, and OAuth's name for a kind of token.
+    r"|^(?:classpath|file):(?:[a-z_.-]*/|[\w-]+\.[a-z]{2,4}$)|^urn:ietf:"
+    # Laravel's rules for a form's field.
+    r"|^(?-i:(?:bail|sometimes|nullable|required(?:_[a-z_]+)?|filled|present|string|confirmed|min|max)(?::[^|]*)?(?:\|[a-z_]+(?::[^|]*)?)+)$"
     # The keys that Stripe, Mapbox and PostHog give out for a page to carry.
     r"|^pk_live_|^pk\.eyJ|^phc_"
     # The address of an Ethereum token's contract.
@@ -306,6 +312,13 @@ def _secrets(path: str, number: int, text: str, lines: dict[int, str], test: boo
                 continue
             if near_tests and not _mixed(match.group("value")):
                 continue
+            # Of `on ? 'ONE_TOKEN' : 'OTHER_TOKEN'` the second is a name too.
+            if text.endswith(("? '", '? "'), 0, match.start("name")) and re.fullmatch("[A-Z_]+", match.group("value")):
+                continue
+            # `:password="form.password"` is given code.
+            if (ext in (".vue", ".html") and text.endswith((":", "["), 0, match.start("name"))
+                    and not (match.group("value").isdigit() or _mixed(match.group("value")))):
+                continue
             if ext in SQL_HOSTS and _names_itself(match.group("name"), match.group("value")):
                 continue
             if _real_value(match.group("value")) and _fixed(match.group("value"), match.group("q"), path):
@@ -356,8 +369,15 @@ def _private_key(number: int, text: str, lines: dict[int, str]) -> str | None:
 def _names_itself(name: str, value: str) -> bool:
     """Whether the value for a token or an API key only says its name again, or is a setting's path that ends in it
     (`"web.search.brave_api_key"` for `BRAVE_API_KEY`): in code it's what the key is looked up by. In a file of settings it
-    can be the token itself. So can a password, or a secret that signs things, anywhere, and then anyone can guess it."""
+    can be the token itself. So can a password, or a secret that signs things, anywhere, and then anyone can guess it. But for
+    `clientSecret`, `"GOOGLE_ADS_CLIENT_SECRET"` is the environment variable that has it, and for `resetPassword`,
+    `"auth/reset-password/:token"` is a page's address."""
+    variable = not name.isupper() and re.fullmatch(r"_*(?!(?:MY|SUPER|THE|THIS)_)[A-Z]+(?:_[A-Z]+){2,}", value)
+    address = re.fullmatch(r"(?:(?:v\d|:?[a-z]+(?:[_-][a-z]+)*)(?:/|$)){2,}", value)
     name, words = (re.sub(r"[_.]", "", text).lower() for text in (name, value))
+    if name not in ("password", "passwd", "secret") and (
+            variable and words.endswith(name) or address and name in words.replace("-", "").split("/")):
+        return True
     return name.endswith(("token", "apikey", "accesskey")) and (
         name.endswith(words) or "." in value and bool(_WORDY.fullmatch(value)) and words.endswith(name))
 
@@ -760,6 +780,12 @@ _SQL_SIGNS = re.compile(r"(?i)\bwhere\b|\bvalues\b|\*|=")  # tells lowercase SQL
 _F_PREFIX = re.compile(r"(?<![\w])(?:[rRbB]?[fF]|[fF][rRbB]|\$@?|@\$)$")
 _AFTER = re.compile(r"""^\s*(?:%\s*[\w(\[]|\.\s*format\s*\(|\+\s*[^\s"'`])""")
 _BEFORE = re.compile(r"""[\w)\]]\s*\+\s*$""")
+# Constants and strings joined to SQL in Java or Kotlin that's given to a call, with nothing to fill in or join after it. A name in
+# capitals is a constant there, most often a table's.
+_CONSTANTS = re.compile(
+    r"""^(?:\s*\+\s*(?:(?:\w+\.)*+[A-Z][A-Z\d_]*+(?![\w.(\[])|"(?:[^"\\%${]|\\.)*+"|'(?:[^'\\%${]|\\.)*+'))++"""
+    r"""(?=\s*(?:,[^+)]*\)|\)+\s*[;,{])[^+]*$)""")
+_JOINS = re.compile(r"(?:append|concat|join|Builder|Buffer)\(")
 _FORMAT_CALL = re.compile(r"(?:Sprintf|String\.format|string\.Format|format)\s*\(\s*$")
 # A tag that sends a template's values as bind parameters, not as text: sql`...${id}` (postgres.js,
 # @vercel/postgres, slonik, drizzle), SQL`...` (sql-template-strings) and Prisma's $queryRaw`...`,
@@ -794,6 +820,8 @@ def _sql(path: str, number: int, text: str, ext: str, own_tag: bool = False) -> 
         if body is None or not _SQL.search(body) or not (_SQL_UPPER.search(body) or _SQL_SIGNS.search(body)):
             continue
         before, after = text[:start], text[end:]
+        if ext in (".java", ".kt") and not _JOINS.search(before):
+            after = _CONSTANTS.sub("", after)
         interpolated = (
             (_F_PREFIX.search(before) and "{" in body)
             or (
@@ -805,7 +833,10 @@ def _sql(path: str, number: int, text: str, ext: str, own_tag: bool = False) -> 
             # A name in capitals is a constant in Kotlin, most often a table's, and `\$` is only a `$`.
             or (ext == ".kt" and quote in ('"', '"""') and re.search(r"(?<!\\)\$[a-z_]", body))
         )
-        built = _AFTER.match(after) or _BEFORE.search(before) or (_FORMAT_CALL.search(before) and re.search(r"%[sdv]|\{\d*\}", body))
+        # A number can't hold a quote, so `%d` alone is fine, unless something else is joined on the line.
+        built = _AFTER.match(after) or _BEFORE.search(before) or (_FORMAT_CALL.search(before) and (
+            re.search(r"%[sv]|\{\d*\}", body)
+            or "%d" in body and (re.search(r"%[^d%]", body) or re.search(r"\+(?!=)", before + after))))
         if interpolated or built:
             return [_finding(
                 path, number, "code/sql",
