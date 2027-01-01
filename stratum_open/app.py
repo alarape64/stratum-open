@@ -572,19 +572,19 @@ def from_env(env: Mapping[str, str] = os.environ) -> Server:
         raise SystemExit("STRATUM_APP_PRIVATE_KEY doesn't look like a PEM private key (it should start with -----BEGIN RSA PRIVATE KEY-----). "
                          "Download the App's private key from GitHub and point STRATUM_APP_PRIVATE_KEY_FILE at it.")
     try:
-        workers = int(env.get("STRATUM_WORKERS", "2"))
+        workers = int(env.get("STRATUM_WORKERS") or "2")
     except ValueError:
         raise SystemExit(f"STRATUM_WORKERS must be a whole number, not {env.get('STRATUM_WORKERS')!r}.") from None
-    db_path = env.get("STRATUM_DB", "stratum.db")
+    db_path = env.get("STRATUM_DB") or "stratum.db"
     try:
         storage = SQLiteStorage(db_path)
     except (sqlite3.Error, RuntimeError, OSError) as exc:
         raise SystemExit(f"Couldn't open the database at {db_path}: {exc}") from None
     return Server(
-        AppAuth(env["STRATUM_APP_ID"], key, api=env.get("STRATUM_GITHUB_API", API)),
+        AppAuth(env["STRATUM_APP_ID"], key, api=env.get("STRATUM_GITHUB_API") or API),
         env["STRATUM_WEBHOOK_SECRET"],
         storage,
-        env.get("STRATUM_WORKDIR", "repos"),
+        env.get("STRATUM_WORKDIR") or "repos",
         env=env,
         workers=max(1, workers),
     )

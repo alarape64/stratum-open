@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
 
     data = sub.add_parser("data", help="see or delete what the GitHub App stored")
     data.add_argument("action", choices=["delete", "purge", "export"])
-    data.add_argument("--db", default=os.environ.get("STRATUM_DB", "stratum.db"))
+    data.add_argument("--db", default=os.environ.get("STRATUM_DB") or "stratum.db")
     data.add_argument("--repo", help="owner/name")
     data.add_argument("--pr", type=int, help="with delete: one PR's findings and job log")
     data.add_argument("--feedback", action="store_true", help="with delete: thumbs-up/down votes and muted rules")

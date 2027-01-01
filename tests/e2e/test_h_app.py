@@ -881,3 +881,16 @@ def test_the_app_labels_a_coding_agents_pr(fake_github, fake_model, tmp_path, mo
     assert "triage: agent-written" in fake_github.labels_on(7)
     assert "**Likely written by a coding agent:** the author is `Copilot` (GitHub Copilot)" in fake_github.summary_comments(7)[0]["body"]
     assert server.storage.export("acme/widget")["jobs"][-1]["outcome"] == "published"
+
+
+def test_empty_settings_use_persistent_defaults(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("threading.Thread.start", lambda self: None)
+    server = from_env({
+        "STRATUM_APP_ID": "1", "STRATUM_WEBHOOK_SECRET": "s",
+        "STRATUM_APP_PRIVATE_KEY": "-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----",
+        "STRATUM_DB": "", "STRATUM_GITHUB_API": "", "STRATUM_WORKDIR": "", "STRATUM_WORKERS": "",
+    })
+    assert (tmp_path / "stratum.db").is_file()
+    assert server.auth.api == "https://api.github.com"
+    assert server.workdir == "repos"
