@@ -517,6 +517,28 @@ def test_keep_marks_handles_rows_without_mark_columns(tmp_path):
     assert rows == [{"case": "acme/widget#7", "verdict": "right", "note": "keep this"}]
 
 
+def test_keep_marks_skips_older_csv_without_key_columns(tmp_path):
+    path = tmp_path / "checks.csv"
+    path.write_text("verdict,note\\nright,keep this\\n", encoding="utf-8")
+    rows = [{"case": "acme/widget#7"}]
+
+    planted._keep_marks(path, rows, ("case",), ("verdict", "note"))
+
+    assert rows == [{"case": "acme/widget#7"}]
+
+
+def test_keep_marks_skips_current_rows_without_key_columns(tmp_path):
+    path = tmp_path / "checks.csv"
+    planted._write(path, ["case", "verdict", "note"], [
+        {"case": "acme/widget#7", "verdict": "right", "note": "keep this"},
+    ])
+    rows = [{"verdict": ""}]
+
+    planted._keep_marks(path, rows, ("case",), ("verdict", "note"))
+
+    assert rows == [{"verdict": ""}]
+
+
 def test_checks_keep_manual_marks_on_rerun(tmp_path, monkeypatch):
     diff = "diff --git a/run.py b/run.py\n--- a/run.py\n+++ b/run.py\n@@ -1 +1,2 @@\n import subprocess\n+subprocess.run(cmd, shell=True)\n"
     monkeypatch.setattr(planted, "_fetch", lambda *_: ({"title": "Run it"}, diff))
