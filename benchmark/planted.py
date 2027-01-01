@@ -569,8 +569,14 @@ def _keep_marks(path: Path, rows: list[dict], key: tuple[str, ...], marks: tuple
     """Copy the hand-made marks of an earlier run onto the same rows of this one."""
     if not path.exists():
         return
-    earlier = {tuple(str(row[k]) for k in key): row for row in _read(path)}
+    earlier = {
+        tuple(str(row[k]) for k in key): row
+        for row in _read(path)
+        if all(k in row for k in key)
+    }
     for row in rows:
+        if not all(k in row for k in key):
+            continue
         old = earlier.get(tuple(str(row[k]) for k in key))
         for mark in marks if old else ():
             row[mark] = row.get(mark, "") or old.get(mark, "")
