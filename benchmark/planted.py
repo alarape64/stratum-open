@@ -573,7 +573,7 @@ def _keep_marks(path: Path, rows: list[dict], key: tuple[str, ...], marks: tuple
     for row in rows:
         old = earlier.get(tuple(str(row[k]) for k in key))
         for mark in marks if old else ():
-            row[mark] = row[mark] or old.get(mark, "")
+            row[mark] = row.get(mark, "") or old.get(mark, "")
 
 
 def _checks(args) -> int:
