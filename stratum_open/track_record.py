@@ -84,7 +84,7 @@ class _Commit:
 
 
 def author_identity(email_or_login: str) -> str:
-    value = email_or_login.strip()
+    value = email_or_login.strip().removeprefix("@")
     match = _NOREPLY.match(value)
     return (match.group(1) if match else value).lower()
 

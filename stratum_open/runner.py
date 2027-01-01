@@ -157,7 +157,7 @@ def skip_reason(pull: dict, action: str | None, policy: Policy) -> str | None:
     login = user.get("login", "")
     if rules.skip_bots and (user.get("type") == "Bot" or login.endswith("[bot]")):
         return f"A PR by a bot ({login}), and review.skip_bots is on."
-    if login.lower() in {name.lower() for name in rules.skip_authors}:
+    if login.lower() in {name.removeprefix("@").lower() for name in rules.skip_authors}:
         return f"PRs by {login} aren't reviewed (review.skip_authors)."
     # GitHub treats label names as case-insensitive, and a repo can't hold both
     # `wip` and `WIP`, so the policy's spelling shouldn't have to match the PR's.

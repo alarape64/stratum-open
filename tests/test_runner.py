@@ -2523,6 +2523,7 @@ def test_the_left_out_notice_stays_inside_its_budget():
         ("review:\n  events: [opened]\n", {}, "synchronize", "Nothing to do for a synchronize event."),
         ("review:\n  skip_bots: true\n", {"user": {"login": "dependabot[bot]", "type": "Bot"}}, "opened", "A PR by a bot"),
         ("review:\n  skip_authors: [Renovate]\n", {"user": {"login": "renovate"}}, "opened", "PRs by renovate"),
+        ("review:\n  skip_authors: [\"@renovate\"]\n", {"user": {"login": "renovate"}}, "opened", "PRs by renovate"),
         ("review:\n  skip_labels: [wip]\n", {"labels": [{"name": "wip"}]}, "opened", "the label 'wip'"),
         # GitHub label names are case-insensitive, and a repo can't hold both `wip` and `WIP`,
         # so the policy's spelling and the PR's don't have to agree; the message uses the PR's.

@@ -69,6 +69,7 @@ def test_author_identity_prefers_the_github_login():
     assert author_identity("49699333+dependabot[bot]@users.noreply.github.com") == "dependabot[bot]"
     assert author_identity(" Bob@Example.com ") == "bob@example.com"
     assert author_identity("Alice") == "alice"
+    assert author_identity("@Alice") == "alice"
 
 
 def test_reverted_squash_merge_counts_against_its_author(repo):
@@ -264,6 +265,7 @@ def test_excluded_authors_have_no_record(repo):
 
     assert set(records(repo, exclude=["Alice", "bob@example.com"])) == set()
     assert set(records(repo, exclude=["123+alice@users.noreply.github.com"])) == {"bob@example.com"}
+    assert set(records(repo, exclude=["@alice"])) == {"bob@example.com"}
 
 
 def test_prs_outside_the_window_are_left_out(repo):
