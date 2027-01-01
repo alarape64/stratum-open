@@ -23,7 +23,6 @@ import csv
 import json
 import os
 import statistics
-import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -35,6 +34,7 @@ from stratum_open.diff import parse_diff  # noqa: E402
 from stratum_open.findings import anchor_to_diff, assign_fingerprints, dedupe, rank  # noqa: E402
 from stratum_open.github.api import GitHub  # noqa: E402
 from stratum_open.model import Model  # noqa: E402
+from stratum_open.cli import _token  # noqa: E402
 from stratum_open.policy import parse_policy  # noqa: E402
 from stratum_open.review import review  # noqa: E402
 
@@ -197,15 +197,6 @@ def _fetch(repo: str, number: int) -> tuple[dict, str]:
     data = {"pull": {k: pull.get(k) for k in ("title", "body", "merged_at", "additions", "deletions")}, "diff": gh.pull_diff(number)}
     path.write_text(json.dumps(data), encoding="utf-8")
     return data["pull"], data["diff"]
-
-
-def _token() -> str:
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if not token:
-        token = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True).stdout.strip()
-    if not token:
-        sys.exit("Set GITHUB_TOKEN to fetch PR diffs.")
-    return token
 
 
 def _write(path: Path, columns: list[str], rows: list[dict]) -> None:

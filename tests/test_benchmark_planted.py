@@ -206,6 +206,14 @@ def test_a_hunk_must_add_another_line_for_one_to_be_dropped_from_it():
     assert "only line its hunk adds" in found[0]
 
 
+def test_missing_github_cli_explains_how_to_authenticate(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(SystemExit, match="GITHUB_TOKEN"):
+        planted._token()
+
+
 def test_planting_fails_loudly_on_a_stale_case():
     with pytest.raises(SystemExit, match="reads"):
         planted.plant(case(10, "        attempts += 2", None), parse_diff(DIFF))

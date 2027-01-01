@@ -5,6 +5,8 @@ enough to help? This folder holds the script that measures it and the results.
 
 ## Method
 
+The scripts read pull requests using `GITHUB_TOKEN` or your GitHub CLI sign-in (`gh auth login`).
+
 1. Take real merged PRs ([prs.json](prs.json)). Merged PRs passed their
    maintainers' review, so most findings on them should be wrong, and a model
    that flags little on them is doing its job.
