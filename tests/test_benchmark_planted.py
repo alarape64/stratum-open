@@ -504,6 +504,19 @@ def test_score_normalises_verdict_case_and_whitespace(tmp_path):
     assert planted.model_scores(tmp_path)["rows"][0]["found"] == 1
 
 
+
+def test_keep_marks_handles_rows_without_mark_columns(tmp_path):
+    path = tmp_path / "checks.csv"
+    planted._write(path, ["case", "verdict", "note"], [
+        {"case": "acme/widget#7", "verdict": "right", "note": "keep this"},
+    ])
+    rows = [{"case": "acme/widget#7"}]
+
+    planted._keep_marks(path, rows, ("case",), ("verdict", "note"))
+
+    assert rows == [{"case": "acme/widget#7", "verdict": "right", "note": "keep this"}]
+
+
 def test_checks_keep_manual_marks_on_rerun(tmp_path, monkeypatch):
     diff = "diff --git a/run.py b/run.py\n--- a/run.py\n+++ b/run.py\n@@ -1 +1,2 @@\n import subprocess\n+subprocess.run(cmd, shell=True)\n"
     monkeypatch.setattr(planted, "_fetch", lambda *_: ({"title": "Run it"}, diff))
