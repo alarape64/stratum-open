@@ -502,3 +502,20 @@ def test_score_normalises_verdict_case_and_whitespace(tmp_path):
           "category": "bug", "path": "a.py", "line": 1, "near": "yes", "title": "t", "detail": "d", "verdict": "Right ", "note": ""}],
     )
     assert planted.model_scores(tmp_path)["rows"][0]["found"] == 1
+
+
+def test_checks_keep_manual_marks_on_rerun(tmp_path, monkeypatch):
+    diff = "diff --git a/run.py b/run.py\n--- a/run.py\n+++ b/run.py\n@@ -1 +1,2 @@\n import subprocess\n+subprocess.run(cmd, shell=True)\n"
+    monkeypatch.setattr(planted, "_fetch", lambda *_: ({"title": "Run it"}, diff))
+    monkeypatch.setattr(planted, "_head_contents", lambda *_: {})
+    risks, prs, out = tmp_path / "risks.yml", tmp_path / "prs.json", tmp_path / "run"
+    risks.write_text("[]", encoding="utf-8")
+    prs.write_text('[{"repo": "acme/widget", "pr": 7}]', encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["planted.py", "checks", "--risks", str(risks), "--prs", str(prs), "--out", str(out)])
+    assert planted.main() == 0
+    table = out / "checks.csv"
+    rows = planted._read(table)
+    rows[0].update(verdict="right", note="cmd is a setting")
+    planted._write(table, planted.CHECK_COLUMNS, rows)
+    assert planted.main() == 0
+    assert planted._read(table) == rows
